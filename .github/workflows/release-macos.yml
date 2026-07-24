@@ -90,6 +90,8 @@ jobs:
           grep -Fq ">v$RELEASE_VERSION<" web/index.html
           grep -Fq "/styles.css?v=$RELEASE_VERSION" web/index.html
           grep -Fq "/indicator_math.js?v=$RELEASE_VERSION" web/index.html
+          grep -Fq "/workspace_layout.js?v=$RELEASE_VERSION" web/index.html
+          grep -Fq "/candlestick_patterns.js?v=$RELEASE_VERSION" web/index.html
           grep -Fq "/app.js?v=$RELEASE_VERSION" web/index.html
 
           echo "release_version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
@@ -141,11 +143,28 @@ jobs:
 
       - name: Recheck release artifacts
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.release_metadata.outputs.release_version }}
         run: |
           set -euo pipefail
           test -f "dist/CryptET Trader.dmg"
           test -f "dist/CryptET Trader-macOS-arm64.zip"
           test -f "dist/SHA256SUMS"
+          VERIFY_DIR="$RUNNER_TEMP/cryptet-release-verify"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          ditto -x -k \
+            "dist/CryptET Trader-macOS-arm64.zip" \
+            "$VERIFY_DIR"
+          PACKAGED_APP="$VERIFY_DIR/CryptET Trader.app"
+          test -f "$PACKAGED_APP/Contents/Resources/backend/web/workspace_layout.js"
+          test -f "$PACKAGED_APP/Contents/Resources/backend/web/candlestick_patterns.js"
+          grep -Fq \
+            "/workspace_layout.js?v=$RELEASE_VERSION" \
+            "$PACKAGED_APP/Contents/Resources/backend/web/index.html"
+          grep -Fq \
+            "/candlestick_patterns.js?v=$RELEASE_VERSION" \
+            "$PACKAGED_APP/Contents/Resources/backend/web/index.html"
           (
             cd dist
             shasum -a 256 -c SHA256SUMS

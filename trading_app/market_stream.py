@@ -586,7 +586,7 @@ class BingXMarketStream:
             additional_headers={
                 "X-SOURCE-KEY": SOURCE_HEADER_VALUE,
             },
-            user_agent_header="CryptET-Terminal/0.7.3",
+            user_agent_header="CryptET-Terminal/0.8.0",
             compression=None,
             open_timeout=8,
             close_timeout=3,

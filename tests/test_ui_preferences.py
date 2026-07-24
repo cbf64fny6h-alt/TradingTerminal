@@ -12,6 +12,7 @@ from trading_app.api import create_app
 from trading_app.schemas import UIPreferencesInput
 from trading_app.service import TerminalServiceError, create_default_service
 from trading_app.ui_preferences import (
+    ManualLayoutPreferences,
     UIPreferences,
     UIPreferencesStore,
     UIPreferencesStoreError,
@@ -26,6 +27,10 @@ PREFERENCES = {
     "sidebar_collapsed": True,
     "chart_refresh_ms": 5_000,
     "saved_manual_leverage": 125,
+    "manual_layout": {
+        "column_percent": 61,
+        "row_percent": 69,
+    },
 }
 
 
@@ -46,7 +51,7 @@ class UIPreferencesStoreTests(unittest.TestCase):
             )
             payload = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(payload["schema"], "cryptet-ui-preferences")
-            self.assertEqual(payload["version"], 1)
+            self.assertEqual(payload["version"], 2)
             self.assertEqual(payload["preferences"], PREFERENCES)
             self.assertEqual(
                 list(path.parent.glob(".ui-preferences.json.*.tmp")),
@@ -80,6 +85,98 @@ class UIPreferencesStoreTests(unittest.TestCase):
             finally:
                 second.audit_store.close()
 
+    def test_version_one_preferences_migrate_in_memory_and_save_as_v2(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            path = Path(raw_directory) / "ui-preferences.json"
+            legacy_preferences = {
+                key: value
+                for key, value in PREFERENCES.items()
+                if key != "manual_layout"
+            }
+            legacy_payload = {
+                "schema": "cryptet-ui-preferences",
+                "version": 1,
+                "preferences": legacy_preferences,
+            }
+            original = json.dumps(
+                legacy_payload,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            ) + "\n"
+            path.write_text(original, encoding="utf-8")
+            store = UIPreferencesStore(path)
+
+            loaded = store.load()
+
+            self.assertEqual(
+                loaded.to_dict()["manual_layout"],
+                {"column_percent": 64, "row_percent": 66},
+            )
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+            store.save(loaded)
+            migrated = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(migrated["version"], 2)
+            self.assertEqual(
+                migrated["preferences"]["manual_layout"],
+                {"column_percent": 64, "row_percent": 66},
+            )
+
+    def test_service_starts_from_v1_and_migrates_on_the_next_update(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            directory = Path(raw_directory)
+            path = directory / "ui-preferences.json"
+            legacy_preferences = {
+                key: value
+                for key, value in PREFERENCES.items()
+                if key != "manual_layout"
+            }
+            original = json.dumps(
+                {
+                    "schema": "cryptet-ui-preferences",
+                    "version": 1,
+                    "preferences": legacy_preferences,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+            path.write_bytes(original)
+
+            first = create_default_service(
+                directory / "config.json",
+                directory / "audit.sqlite3",
+            )
+            try:
+                loaded = first.get_ui_preferences()
+                self.assertEqual(
+                    loaded["manual_layout"],
+                    {"column_percent": 64, "row_percent": 66},
+                )
+                self.assertEqual(path.read_bytes(), original)
+                first.update_ui_preferences(loaded)
+            finally:
+                first.audit_store.close()
+
+            migrated = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(migrated["version"], 2)
+
+            second = create_default_service(
+                directory / "config.json",
+                directory / "audit.sqlite3",
+            )
+            try:
+                self.assertEqual(
+                    second.get_ui_preferences()["manual_layout"],
+                    {"column_percent": 64, "row_percent": 66},
+                )
+            finally:
+                second.audit_store.close()
+
     def test_corruption_fails_closed_and_is_not_reset_at_startup(self) -> None:
         with tempfile.TemporaryDirectory() as raw_directory:
             directory = Path(raw_directory)
@@ -98,6 +195,59 @@ class UIPreferencesStoreTests(unittest.TestCase):
 
             self.assertEqual(preferences_path.read_bytes(), corrupt)
 
+    def test_unknown_version_and_malformed_legacy_document_fail_closed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            path = Path(raw_directory) / "ui-preferences.json"
+            legacy_preferences = {
+                key: value
+                for key, value in PREFERENCES.items()
+                if key != "manual_layout"
+            }
+            cases = (
+                {
+                    "schema": "cryptet-ui-preferences",
+                    "version": 3,
+                    "preferences": PREFERENCES,
+                },
+                {
+                    "schema": "cryptet-ui-preferences",
+                    "version": 2.0,
+                    "preferences": PREFERENCES,
+                },
+                {
+                    "schema": "cryptet-ui-preferences",
+                    "version": "2",
+                    "preferences": PREFERENCES,
+                },
+                {
+                    "schema": "cryptet-ui-preferences",
+                    "version": True,
+                    "preferences": legacy_preferences,
+                },
+                {
+                    "schema": "cryptet-ui-preferences",
+                    "version": 1,
+                    "preferences": {
+                        **legacy_preferences,
+                        "manual_layout": PREFERENCES["manual_layout"],
+                    },
+                },
+                {
+                    "schema": "cryptet-ui-preferences",
+                    "version": 2,
+                    "preferences": legacy_preferences,
+                },
+            )
+            for payload in cases:
+                with self.subTest(payload=payload):
+                    original = json.dumps(payload).encode("utf-8")
+                    path.write_bytes(original)
+                    with self.assertRaises(UIPreferencesStoreError):
+                        UIPreferencesStore(path).load()
+                    self.assertEqual(path.read_bytes(), original)
+
     def test_store_rejects_extra_fields_duplicates_and_wrong_types(self) -> None:
         with tempfile.TemporaryDirectory() as raw_directory:
             store = UIPreferencesStore(
@@ -113,11 +263,49 @@ class UIPreferencesStoreTests(unittest.TestCase):
                 {**PREFERENCES, "sidebar_collapsed": 1},
                 {**PREFERENCES, "chart_refresh_ms": True},
                 {**PREFERENCES, "saved_manual_leverage": False},
+                {
+                    **PREFERENCES,
+                    "manual_layout": {
+                        "column_percent": True,
+                        "row_percent": 69,
+                    },
+                },
+                {
+                    **PREFERENCES,
+                    "manual_layout": {
+                        "column_percent": 34,
+                        "row_percent": 69,
+                    },
+                },
+                {
+                    **PREFERENCES,
+                    "manual_layout": {
+                        "column_percent": 61,
+                        "row_percent": 76,
+                    },
+                },
             )
             for candidate in cases:
                 with self.subTest(candidate=candidate):
                     with self.assertRaises(UIPreferencesStoreError):
                         store.save(candidate)
+            self.assertFalse(store.path.exists())
+
+    def test_store_revalidates_typed_preferences_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            store = UIPreferencesStore(
+                Path(raw_directory) / "ui-preferences.json"
+            )
+            invalid = UIPreferences(
+                manual_layout=ManualLayoutPreferences(
+                    column_percent=99,
+                    row_percent=-1,
+                )
+            )
+
+            with self.assertRaises(UIPreferencesStoreError):
+                store.save(invalid)
+
             self.assertFalse(store.path.exists())
 
     def test_pydantic_contract_normalizes_and_rejects_invalid_values(self) -> None:
@@ -133,6 +321,34 @@ class UIPreferencesStoreTests(unittest.TestCase):
             {**PREFERENCES, "chart_refresh_ms": 3_000},
             {**PREFERENCES, "saved_manual_leverage": 1_001},
             {**PREFERENCES, "sidebar_collapsed": "yes"},
+            {
+                **PREFERENCES,
+                "manual_layout": {
+                    "column_percent": False,
+                    "row_percent": 69,
+                },
+            },
+            {
+                **PREFERENCES,
+                "manual_layout": {
+                    "column_percent": "61",
+                    "row_percent": 69,
+                },
+            },
+            {
+                **PREFERENCES,
+                "manual_layout": {
+                    "column_percent": 61,
+                    "row_percent": 69.0,
+                },
+            },
+            {
+                **PREFERENCES,
+                "manual_layout": {
+                    "column_percent": 76,
+                    "row_percent": 69,
+                },
+            },
             {**PREFERENCES, "unexpected": True},
         )
         for candidate in cases:

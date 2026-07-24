@@ -45,7 +45,8 @@ class Release060UITests(unittest.TestCase):
         self.assertIn("setPairSelectorOpen", self.javascript)
 
         manual_layout = re.search(
-            r'<div class="manual-layout">(?P<body>.*?)</div>\s*</section>',
+            r'<div\b[^>]*\bclass="manual-layout"[^>]*>'
+            r'(?P<body>.*?)</div>\s*</section>',
             self.html,
             re.DOTALL,
         )
