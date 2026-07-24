@@ -62,7 +62,12 @@ class _TerminalV05Stub(_TerminalStub):
 class LocalAPISecurityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.token = "a" * 64
-        self.app = create_app(_TerminalStub(), session_token=self.token)
+        self.bootstrap_token = "b" * 64
+        self.app = create_app(
+            _TerminalStub(),
+            session_token=self.token,
+            bootstrap_token=self.bootstrap_token,
+        )
 
     @staticmethod
     async def _request(
@@ -128,44 +133,107 @@ class LocalAPISecurityTests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertNotIn(self.token.encode(), body)
 
-    def test_query_token_is_exchanged_for_a_cookie_and_stripped(self) -> None:
+    def test_bootstrap_nonce_is_exchanged_for_cookie_and_stripped(self) -> None:
         """Режим разработки: браузер не может поставить заголовок сам.
 
-        Токен принимается один раз из строки запроса, обменивается на
+        Одноразовый nonce принимается из строки запроса, обменивается на
         httpOnly-cookie, после чего адрес очищается через redirect — чтобы
         секрет не оседал в истории браузера и в заголовке Referer.
         """
 
         status, headers, _ = asyncio.run(
             self._request(
-                self.app, "GET", "/", query=f"session={self.token}"
+                self.app,
+                "GET",
+                "/",
+                query=f"bootstrap={self.bootstrap_token}",
             )
         )
 
         self.assertEqual(status, 303)
         # Redirect ведёт на тот же путь уже без токена.
-        self.assertNotIn("session=", headers["location"])
+        self.assertNotIn("bootstrap=", headers["location"])
         cookie = headers["set-cookie"]
         self.assertIn(f"cryptet_terminal_session={self.token}", cookie)
+        self.assertNotIn(self.bootstrap_token, cookie)
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=strict", cookie)
 
-    def test_query_token_is_never_accepted_on_the_api_surface(self) -> None:
+    def test_bootstrap_nonce_is_single_use(self) -> None:
+        first_status, _, _ = asyncio.run(
+            self._request(
+                self.app,
+                "GET",
+                "/",
+                query=f"bootstrap={self.bootstrap_token}",
+            )
+        )
+        replay_status, _, _ = asyncio.run(
+            self._request(
+                self.app,
+                "GET",
+                "/",
+                query=f"bootstrap={self.bootstrap_token}",
+            )
+        )
+        self.assertEqual(first_status, 303)
+        self.assertEqual(replay_status, 403)
+
+    def test_bootstrap_nonce_is_atomically_single_use(self) -> None:
+        async def request_twice():
+            return await asyncio.gather(
+                self._request(
+                    self.app,
+                    "GET",
+                    "/",
+                    query=f"bootstrap={self.bootstrap_token}",
+                ),
+                self._request(
+                    self.app,
+                    "GET",
+                    "/",
+                    query=f"bootstrap={self.bootstrap_token}",
+                ),
+            )
+
+        responses = asyncio.run(request_twice())
+        self.assertEqual(
+            sorted(response[0] for response in responses),
+            [303, 403],
+        )
+
+    def test_bootstrap_nonce_is_never_accepted_on_the_api_surface(self) -> None:
         # На /api/* токен в URL не работает: там его негде безопасно спрятать.
         status, _, _ = asyncio.run(
             self._request(
-                self.app, "GET", "/api/status", query=f"session={self.token}"
+                self.app,
+                "GET",
+                "/api/status",
+                query=f"bootstrap={self.bootstrap_token}",
             )
         )
         self.assertEqual(status, 403)
 
-    def test_wrong_query_token_is_rejected(self) -> None:
+    def test_session_bearer_is_never_accepted_in_query_string(self) -> None:
         status, _, _ = asyncio.run(
-            self._request(self.app, "GET", "/", query=f"session={'b' * 64}")
+            self._request(
+                self.app,
+                "GET",
+                "/",
+                query=f"session={self.token}",
+            )
         )
         self.assertEqual(status, 403)
 
-    def test_query_token_does_not_authorize_a_mutation(self) -> None:
+    def test_wrong_bootstrap_nonce_is_rejected(self) -> None:
+        status, _, _ = asyncio.run(
+            self._request(
+                self.app, "GET", "/", query=f"bootstrap={'c' * 64}"
+            )
+        )
+        self.assertEqual(status, 403)
+
+    def test_bootstrap_nonce_does_not_authorize_a_mutation(self) -> None:
         # Обмен разрешён только для GET: POST с токеном в URL был бы удобной
         # мишенью для чужой ссылки, открытой в браузере пользователя.
         status, _, _ = asyncio.run(
@@ -174,7 +242,7 @@ class LocalAPISecurityTests(unittest.TestCase):
                 "POST",
                 "/api/poll",
                 headers={"X-Terminal-Request": "1"},
-                query=f"session={self.token}",
+                query=f"bootstrap={self.bootstrap_token}",
             )
         )
         self.assertEqual(status, 403)
@@ -416,6 +484,29 @@ class LocalAPISecurityTests(unittest.TestCase):
     def test_short_session_token_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             create_app(_TerminalStub(), session_token="short")
+
+    def test_short_bootstrap_token_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            create_app(
+                _TerminalStub(),
+                session_token=self.token,
+                bootstrap_token="short",
+            )
+
+    def test_bootstrap_token_requires_distinct_session_token(self) -> None:
+        with self.assertRaises(ValueError):
+            create_app(
+                _TerminalStub(),
+                session_token=self.token,
+                bootstrap_token=self.token,
+            )
+
+    def test_bootstrap_token_requires_a_session_token(self) -> None:
+        with self.assertRaises(ValueError):
+            create_app(
+                _TerminalStub(),
+                bootstrap_token=self.bootstrap_token,
+            )
 
 
 if __name__ == "__main__":

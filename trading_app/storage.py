@@ -29,6 +29,11 @@ class AuditStore:
         # более поздний ``mkdir(mode=0o700)`` в других хранилищах уже не
         # сработает на существующем каталоге.
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # При обновлении каталог уже может существовать с более широкими
+        # правами. Ограничиваем и его, и ранее созданные SQLite-файлы до того,
+        # как SQLite откроет журнал; повторный вызов после инициализации
+        # покрывает только что созданные WAL/SHM.
+        self._restrict_permissions()
         self._lock = threading.RLock()
         self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
@@ -39,10 +44,12 @@ class AuditStore:
         """Оставить журнал читаемым только владельцу.
 
         В журнале нет секретов, но есть полная торговая история (пары, объёмы,
-        плечо, цены входа, PnL).  Остальные хранилища проекта пишутся с 0600 —
-        WAL и SHM создаёт сам SQLite, поэтому их права выставляются отдельно.
+        плечо, цены входа, PnL). Каталог закрывается до открытия SQLite, а
+        основной файл, WAL и SHM получают тот же режим, что и остальные
+        приватные хранилища проекта.
         """
 
+        os.chmod(self.path.parent, stat.S_IRWXU)
         for suffix in ("", "-wal", "-shm"):
             candidate = self.path.with_name(self.path.name + suffix)
             try:

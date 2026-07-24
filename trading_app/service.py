@@ -1624,6 +1624,22 @@ class TerminalService:
             raise TerminalServiceError(
                 "Для Live-режима сначала сохраните учётную запись CryptET Premium"
             )
+        premium_authenticated = False
+        if config.mode is TradingMode.LIVE:
+            # Merely having credentials in Keychain is not evidence that they
+            # are valid.  Authenticate a fresh in-memory session before arming
+            # any path that can place a real order.
+            try:
+                self.validate_cryptet_credentials()
+            except TerminalServiceError as error:
+                self._fail_closed_live_source(error)
+                with self._lock:
+                    self._source_state = "error"
+                    self._source_error = str(error)
+                raise TerminalServiceError(
+                    f"Не удалось проверить вход в CryptET Premium: {error}"
+                ) from None
+            premium_authenticated = True
         if config.mode is not TradingMode.PAPER and not self._has_credentials(
             self._bingx_store(config.mode)
         ):
@@ -1642,9 +1658,16 @@ class TerminalService:
                     )
                 self._kill_switch = False
                 self._automation_enabled = True
-        # В журнале явно видно, из какого источника пришёл бы сигнал: на
-        # публичных сигналах состав и время выхода отличаются от Premium.
-        source_label = "Premium" if premium_configured else "публичный источник"
+        # Do not call configured credentials a verified Premium source.  Outside
+        # Live authentication is intentionally deferred until the first poll.
+        if premium_authenticated:
+            source_label = "аутентифицированная сессия CryptET"
+        elif premium_configured:
+            source_label = (
+                "учётная запись CryptET настроена; вход проверится при опросе"
+            )
+        else:
+            source_label = "публичный источник CryptET"
         self.audit_store.add_event(
             "warning" if config.mode is TradingMode.LIVE else "info",
             "automation",
@@ -1830,6 +1853,28 @@ class TerminalService:
             self._premium_session = session
         return session
 
+    def _fail_closed_live_source(self, error: Exception) -> None:
+        """Disarm new Live orders after an authenticated-source failure."""
+
+        with self._lock:
+            was_enabled = self._automation_enabled
+            self._automation_enabled = False
+            self._premium_session = None
+            self._source_premium = None
+            # Invalidate an in-progress start even when automation has not yet
+            # reached its final armed state.
+            self._control_generation += 1
+        if was_enabled:
+            self.audit_store.add_event(
+                "error",
+                "automation",
+                (
+                    "Автоторговля Live выключена: аутентифицированный "
+                    "источник CryptET недоступен"
+                ),
+                {"reason": str(error)},
+            )
+
     def _poll_source(self, config: AppConfig) -> None:
         client = CryptETClient()
         session: CryptETPremiumSession | None = None
@@ -1845,39 +1890,62 @@ class TerminalService:
             source_error = error
             if isinstance(error, CryptETAuthError):
                 with self._lock:
-                    self._source_premium = False
+                    self._source_premium = None
                     self._premium_session = None
+            if config.mode is TradingMode.LIVE:
+                self._fail_closed_live_source(error)
 
-        try:
-            if session is None:
-                references = client.discover_references(limit=50)
-            else:
-                home = session.get_html(f"{DEFAULT_BASE_URL}/ru/")
-                references = parse_signal_references_html(home)
-                with self._lock:
-                    self._source_premium = True
-            ordered_references = sorted(
-                references,
-                key=lambda item: (
-                    item.published_at or datetime.min.replace(tzinfo=UTC),
-                    item.source_id,
-                ),
+        # Public discovery is useful for Paper/VST, but is not an acceptable
+        # substitute for the paid, authenticated source when real funds are in
+        # scope.  A missing or failed Live session therefore yields no new
+        # references at all.
+        if config.mode is TradingMode.LIVE and session is None:
+            source_error = source_error or CryptETAuthError(
+                "Аутентифицированная сессия CryptET Premium недоступна"
             )
-            for reference in ordered_references:
-                if self.audit_store.has_signal(reference.source_id):
-                    continue
-                self._process_reference(client, session, reference, config)
-        except (
-            CryptETError,
-            CryptETAuthError,
-            CryptETRequestError,
-            CredentialStoreError,
-        ) as error:
-            source_error = source_error or error
+            self._fail_closed_live_source(source_error)
+        else:
+            try:
+                if session is None:
+                    references = client.discover_references(limit=50)
+                else:
+                    home = session.get_html(f"{DEFAULT_BASE_URL}/ru/")
+                    references = parse_signal_references_html(home)
+                    with self._lock:
+                        self._source_premium = True
+                ordered_references = sorted(
+                    references,
+                    key=lambda item: (
+                        item.published_at or datetime.min.replace(tzinfo=UTC),
+                        item.source_id,
+                    ),
+                )
+                for reference in ordered_references:
+                    if self.audit_store.has_signal(reference.source_id):
+                        continue
+                    self._process_reference(client, session, reference, config)
+            except (
+                CryptETError,
+                CryptETAuthError,
+                CryptETRequestError,
+                CredentialStoreError,
+            ) as error:
+                source_error = source_error or error
+                if config.mode is TradingMode.LIVE:
+                    self._fail_closed_live_source(error)
+                    if isinstance(
+                        error, (CryptETAuthError, CryptETRequestError)
+                    ):
+                        # Public pages may still reduce exposure for already
+                        # persisted orders, but are never used to discover a
+                        # replacement Live signal.
+                        session = None
 
         # Lifecycle reconciliation is independent from discovery.  A broken RSS
         # or changed home page must not suppress direct checks of already known
-        # copied-signal URLs.
+        # copied-signal URLs.  If a Live session is unavailable, the public
+        # client may only re-check already persisted URLs; it cannot discover or
+        # submit a new trade, and provider settlement can only reduce exposure.
         try:
             self._monitor_provider_states(client, session, config)
         except (
@@ -1887,7 +1955,8 @@ class TerminalService:
             CredentialStoreError,
         ) as error:
             source_error = source_error or error
-
+            if config.mode is TradingMode.LIVE:
+                self._fail_closed_live_source(error)
         with self._lock:
             self._source_state = "error" if source_error else "online"
             self._source_last_poll = _now_iso()
@@ -1896,7 +1965,13 @@ class TerminalService:
                 self._source_premium = False
         if source_error is not None:
             self._log_once(
-                "source", str(source_error), "Источник CryptET частично недоступен"
+                "source",
+                str(source_error),
+                (
+                    "Источник CryptET недоступен; новые Live-заявки выключены"
+                    if config.mode is TradingMode.LIVE
+                    else "Источник CryptET частично недоступен"
+                ),
             )
 
     def _process_reference(
@@ -1917,6 +1992,10 @@ class TerminalService:
                 with self._lock:
                     self._source_premium = True
         except (CryptETError, CryptETAuthError, CryptETRequestError) as error:
+            if config.mode is TradingMode.LIVE and isinstance(
+                error, (CryptETAuthError, CryptETRequestError)
+            ):
+                raise
             notice = (reference.source_id, type(error).__name__)
             if notice not in self._failure_notices:
                 self._failure_notices.add(notice)
@@ -2223,6 +2302,12 @@ class TerminalService:
                 CryptETRequestError,
                 ValueError,
             ) as error:
+                if (
+                    config.mode is TradingMode.LIVE
+                    and session is not None
+                    and isinstance(error, CryptETRequestError)
+                ):
+                    raise
                 self._log_once(
                     "provider_state",
                     f"{source_id}:{type(error).__name__}:{error}",

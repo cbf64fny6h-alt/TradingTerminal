@@ -1,13 +1,19 @@
+import threading
 import tempfile
 import unittest
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from trading_app.bingx import BingXNetworkError
 from trading_app.config import ConfigStore
 from trading_app.credentials import MemoryCredentialStore
+from trading_app.cryptet import SignalLifecycle, SignalReference
+from trading_app.cryptet_premium import (
+    CryptETAuthError,
+    CryptETSessionStatus,
+)
 from trading_app.models import (
     AppConfig,
     PairConfig,
@@ -344,7 +350,7 @@ class TerminalServiceSafetyTests(unittest.TestCase):
             for item in self.audit_store.list_events()
             if item["kind"] == "automation"
         ][0]
-        self.assertIn("Premium", started["message"])
+        self.assertIn("вход проверится при опросе", started["message"])
 
     def test_live_automation_still_requires_premium_account(self) -> None:
         # Реальные деньги остаются на прежнем контракте: без Premium не стартуем.
@@ -376,12 +382,271 @@ class TerminalServiceSafetyTests(unittest.TestCase):
                 }
 
         # Starting non-paper automation intentionally performs a real read-only
-        # key check.  Replace that client in this unit test so no network is used.
-        with patch.object(
-            service, "_exchange_client", return_value=ReadOnlyValidationClient()
+        # key check and a fresh CryptET login.  Replace both network clients in
+        # this unit test.
+        premium_session = MagicMock()
+        premium_session.authenticate.return_value = CryptETSessionStatus(
+            authenticated=True,
+            premium=None,
+            message="Вход выполнен",
+        )
+        with (
+            patch.object(
+                service, "_exchange_client", return_value=ReadOnlyValidationClient()
+            ),
+            patch(
+                "trading_app.service.CryptETPremiumSession",
+                return_value=premium_session,
+            ),
         ):
             service.start_automation("LIVE")
         self.assertTrue(service.status()["automation"]["enabled"])
+        premium_session.authenticate.assert_called_once_with()
+
+    def test_live_source_failure_invalidates_parallel_start(self) -> None:
+        service = self._service(AppConfig(mode=TradingMode.LIVE))
+        self.cryptet_store.set_credentials("premium-user", "premium-password")
+        self.bingx_stores["live"].set_credentials("api-key", "api-secret")
+        validation_started = threading.Event()
+        allow_validation_to_finish = threading.Event()
+        fake_exchange = _FakeBingX()
+
+        def pause_bingx_validation() -> None:
+            validation_started.set()
+            allow_validation_to_finish.wait()
+
+        fake_exchange.validation_callback = pause_bingx_validation
+        premium_session = MagicMock()
+        premium_session.authenticate.return_value = CryptETSessionStatus(
+            authenticated=True,
+            premium=None,
+            message="Вход выполнен",
+        )
+        start_errors = []
+
+        def start_live() -> None:
+            try:
+                service.start_automation("LIVE")
+            except Exception as error:
+                start_errors.append(error)
+
+        with (
+            patch.object(service, "_exchange_client", return_value=fake_exchange),
+            patch(
+                "trading_app.service.CryptETPremiumSession",
+                return_value=premium_session,
+            ),
+        ):
+            start_thread = threading.Thread(target=start_live)
+            start_thread.start()
+            try:
+                self.assertTrue(validation_started.wait(timeout=2))
+                service._fail_closed_live_source(
+                    CryptETAuthError("Сессия CryptET истекла")
+                )
+            finally:
+                allow_validation_to_finish.set()
+                start_thread.join(timeout=2)
+
+        self.assertFalse(start_thread.is_alive())
+        self.assertEqual(len(start_errors), 1)
+        self.assertIsInstance(start_errors[0], TerminalServiceError)
+        self.assertIn("изменилось во время проверки", str(start_errors[0]))
+        self.assertFalse(service.status()["automation"]["enabled"])
+
+    def test_live_invalid_premium_login_never_arms_or_uses_public_source(
+        self,
+    ) -> None:
+        service = self._service(AppConfig(mode=TradingMode.LIVE))
+        self.cryptet_store.set_credentials("premium-user", "wrong-password")
+        self.bingx_stores["live"].set_credentials("api-key", "api-secret")
+        fake_exchange = _FakeBingX()
+        public_source = MagicMock()
+        premium_session = MagicMock()
+        premium_session.authenticate.side_effect = CryptETAuthError(
+            "CryptET не принял логин или пароль"
+        )
+
+        with (
+            patch.object(service, "_exchange_client", return_value=fake_exchange),
+            patch(
+                "trading_app.service.CryptETPremiumSession",
+                return_value=premium_session,
+            ),
+            patch("trading_app.service.CryptETClient", return_value=public_source),
+        ):
+            with self.assertRaisesRegex(TerminalServiceError, "проверить вход"):
+                service.start_automation("LIVE")
+
+        self.assertFalse(service.status()["automation"]["enabled"])
+        public_source.discover_references.assert_not_called()
+        self.assertEqual(fake_exchange.created_orders, [])
+
+    def test_live_expired_premium_session_disables_copy_without_public_fallback(
+        self,
+    ) -> None:
+        service = self._service(AppConfig(mode=TradingMode.LIVE))
+        self.cryptet_store.set_credentials("premium-user", "premium-password")
+        self.bingx_stores["live"].set_credentials("api-key", "api-secret")
+        self.audit_store.set_copy_arm(
+            "BTCUSDT",
+            enabled=True,
+            armed_after=(utc_now() - timedelta(minutes=5)).isoformat(),
+            baseline_source_id="old-live-signal",
+        )
+        signal = _active_signal()
+        reference = SignalReference(
+            url=signal.source_id,
+            source_id=signal.source_id,
+            published_at=signal.valid_from,
+        )
+        public_source = MagicMock()
+        public_source.discover_references.return_value = [reference]
+        public_source.fetch_signal.return_value = signal
+        fake_exchange = _FakeBingX()
+        due = Signal(
+            pair="ETHUSDT",
+            side=Side.LONG,
+            entry=Decimal("100"),
+            tp=Decimal("110"),
+            sl=Decimal("90"),
+            valid_from=utc_now() - timedelta(minutes=2),
+            close_at=utc_now() - timedelta(minutes=1),
+            source_id="live-deadline-during-source-failure",
+        )
+        self.audit_store.add_signal(
+            due.source_id,
+            due.pair,
+            due.to_dict(),
+            status="submitted",
+        )
+        self.audit_store.update_signal_execution(
+            due.source_id,
+            execution_mode="live",
+            client_order_id="ct_live_deadline",
+        )
+        tracked = Signal(
+            pair="SOLUSDT",
+            side=Side.LONG,
+            entry=Decimal("100"),
+            tp=Decimal("110"),
+            sl=Decimal("90"),
+            valid_from=utc_now() - timedelta(minutes=1),
+            close_at=utc_now() + timedelta(minutes=10),
+            source_id="live-lifecycle-during-source-failure",
+        )
+        self.audit_store.add_signal(
+            tracked.source_id,
+            tracked.pair,
+            tracked.to_dict(),
+            status="submitted",
+        )
+        self.audit_store.update_signal_execution(
+            tracked.source_id,
+            execution_mode="live",
+            client_order_id="ct_live_lifecycle",
+        )
+        public_source.fetch_signal_lifecycle.return_value = SignalLifecycle(
+            source_id=tracked.source_id,
+            source_url=tracked.source_id,
+            state="active",
+            pair=tracked.pair,
+        )
+        premium_session = MagicMock()
+        premium_session.authenticate.return_value = CryptETSessionStatus(
+            authenticated=True,
+            premium=None,
+            message="Вход выполнен",
+        )
+        premium_session.get_html.side_effect = CryptETAuthError(
+            "Сессия CryptET истекла"
+        )
+
+        with (
+            patch.object(service, "_exchange_client", return_value=fake_exchange),
+            patch(
+                "trading_app.service.CryptETPremiumSession",
+                return_value=premium_session,
+            ),
+            patch("trading_app.service.CryptETClient", return_value=public_source),
+        ):
+            service.start_automation("LIVE")
+            self.assertTrue(service.status()["automation"]["enabled"])
+            service.poll_once()
+
+        status = service.status()
+        self.assertFalse(status["automation"]["enabled"])
+        self.assertEqual(status["source"]["state"], "error")
+        self.assertIsNone(status["source"]["premium"])
+        public_source.discover_references.assert_not_called()
+        public_source.fetch_signal.assert_not_called()
+        public_source.fetch_signal_lifecycle.assert_called_once_with(
+            tracked.source_id
+        )
+        self.assertEqual(fake_exchange.created_orders, [])
+        self.assertEqual(
+            fake_exchange.cancel_one_calls,
+            [("ETHUSDT", None, "ct_live_deadline")],
+        )
+        self.assertEqual(
+            [
+                item["source_id"]
+                for item in self.audit_store.list_signals_by_status("expired")
+            ],
+            [due.source_id],
+        )
+        self.assertFalse(
+            any(
+                item["source_id"] == signal.source_id
+                for item in self.audit_store.list_signals()
+            )
+        )
+        self.assertTrue(
+            any(
+                event["kind"] == "automation"
+                and "Live выключена" in event["message"]
+                for event in self.audit_store.list_events()
+            )
+        )
+
+    def test_testnet_without_premium_still_copies_from_public_source(self) -> None:
+        service = self._service(AppConfig(mode=TradingMode.TESTNET))
+        self.bingx_stores["testnet"].set_credentials("api-key", "api-secret")
+        self.audit_store.set_copy_arm(
+            "BTCUSDT",
+            enabled=True,
+            armed_after=(utc_now() - timedelta(minutes=5)).isoformat(),
+            baseline_source_id="old-testnet-signal",
+        )
+        signal = _active_signal()
+        reference = SignalReference(
+            url=signal.source_id,
+            source_id=signal.source_id,
+            published_at=signal.valid_from,
+        )
+        public_source = MagicMock()
+        public_source.discover_references.return_value = [reference]
+        public_source.fetch_signal.return_value = signal
+        public_source.fetch_signal_lifecycle.return_value = SignalLifecycle(
+            source_id=signal.source_id,
+            source_url=signal.source_id,
+            state="active",
+            pair=signal.pair,
+        )
+        fake_exchange = _FakeBingX()
+
+        with (
+            patch.object(service, "_exchange_client", return_value=fake_exchange),
+            patch("trading_app.service.CryptETClient", return_value=public_source),
+        ):
+            service.start_automation()
+            service.poll_once()
+
+        public_source.discover_references.assert_called_once_with(limit=50)
+        self.assertTrue(service.status()["automation"]["enabled"])
+        self.assertFalse(service.status()["source"]["premium"])
+        self.assertEqual(len(fake_exchange.created_orders), 1)
+        self.assertEqual(self.audit_store.list_signals()[0]["status"], "submitted")
 
     def test_start_does_not_override_kill_during_credential_validation(self) -> None:
         service = self._service(AppConfig(mode=TradingMode.TESTNET))

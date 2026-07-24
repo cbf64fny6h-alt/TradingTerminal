@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -47,8 +48,8 @@ from .ui_preferences import UIPreferencesStoreError
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 SESSION_COOKIE = "cryptet_terminal_session"
-# Имя одноразового параметра начальной выдачи сессии (см. middleware ниже).
-SESSION_QUERY_PARAMETER = "session"
+# Одноразовый секрет начальной выдачи сессии (см. middleware ниже).
+BOOTSTRAP_QUERY_PARAMETER = "bootstrap"
 CONTENT_SECURITY_POLICY = "; ".join(
     (
         "default-src 'none'",
@@ -90,6 +91,7 @@ def create_app(
     service: TerminalService | None = None,
     *,
     session_token: str | None = None,
+    bootstrap_token: str | None = None,
     market_stream: BingXMarketStream | None = None,
     chart_data_client: BingXChartClient | None = None,
 ) -> FastAPI:
@@ -99,6 +101,37 @@ def create_app(
             character in session_token for character in "\r\n\x00"
         ):
             raise ValueError("Некорректный токен сессии приложения")
+    if bootstrap_token is not None:
+        bootstrap_token = bootstrap_token.strip()
+        if len(bootstrap_token) < 32 or any(
+            character in bootstrap_token for character in "\r\n\x00"
+        ):
+            raise ValueError("Некорректный bootstrap-токен приложения")
+        if session_token is None:
+            raise ValueError(
+                "Bootstrap-токен требует токен сессии приложения"
+            )
+        if hmac.compare_digest(bootstrap_token, session_token):
+            raise ValueError(
+                "Bootstrap-токен должен отличаться от токена сессии"
+            )
+    bootstrap_lock = Lock()
+    bootstrap_available = bootstrap_token is not None
+
+    def consume_bootstrap_token(candidate: str) -> bool:
+        """Atomically validate and invalidate the browser bootstrap nonce."""
+
+        nonlocal bootstrap_available
+        if bootstrap_token is None or not candidate:
+            return False
+        with bootstrap_lock:
+            if not bootstrap_available:
+                return False
+            if not hmac.compare_digest(candidate, bootstrap_token):
+                return False
+            bootstrap_available = False
+            return True
+
     terminal = service or create_default_service(config_path(), audit_path())
     live_market = market_stream or BingXMarketStream()
 
@@ -115,7 +148,7 @@ def create_app(
 
     application = FastAPI(
         title="CryptET Local Terminal",
-        version="0.7.2",
+        version="0.7.3",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -134,7 +167,7 @@ def create_app(
 
         header_token = request.headers.get("x-terminal-session", "")
         cookie_token = request.cookies.get(SESSION_COOKIE, "")
-        query_token = request.query_params.get(SESSION_QUERY_PARAMETER, "")
+        query_token = request.query_params.get(BOOTSTRAP_QUERY_PARAMETER, "")
         header_authenticated = bool(
             session_token
             and header_token
@@ -145,11 +178,6 @@ def create_app(
             and cookie_token
             and hmac.compare_digest(cookie_token, session_token)
         )
-        query_authenticated = bool(
-            session_token
-            and query_token
-            and hmac.compare_digest(query_token, session_token)
-        )
 
         host = (request.url.hostname or "").lower()
         header_value = request.headers.get("host", "")
@@ -157,19 +185,19 @@ def create_app(
         if host not in LOCAL_HOSTS or header_host not in LOCAL_HOSTS:
             return reject("Терминал доступен только локально")
 
-        # Обмен токена из строки запроса на httpOnly-cookie.  Нативная оболочка
-        # ставит заголовок сама, а обычный браузер задать его не может — поэтому
-        # режим разработки передаёт тот же секрет один раз через URL.  Сразу
-        # после обмена делаем redirect на чистый путь, чтобы токен не оседал в
-        # адресной строке, истории и заголовке Referer.  Разрешено только для
-        # GET по не-API пути: на /api/* токен в URL не принимается никогда.
-        if (
-            session_token is not None
-            and query_authenticated
-            and request.method == "GET"
-            and not api_response
-        ):
-            clean_url = request.url.remove_query_params(SESSION_QUERY_PARAMETER)
+        # Браузер режима разработки получает отдельный одноразовый nonce, а не
+        # bearer-токен сессии. Обмен атомарно гасит nonce и выдаёт bearer только
+        # в httpOnly-cookie. Повтор, API-запрос или иной HTTP-метод отклоняется.
+        if query_token:
+            if (
+                request.method != "GET"
+                or api_response
+                or not consume_bootstrap_token(query_token)
+            ):
+                return reject("Bootstrap-сессия приложения недействительна")
+            clean_url = request.url.remove_query_params(
+                BOOTSTRAP_QUERY_PARAMETER
+            )
             redirect = RedirectResponse(str(clean_url), status_code=303)
             redirect.set_cookie(
                 key=SESSION_COOKIE,
