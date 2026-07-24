@@ -1,0 +1,224 @@
+name: Release macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing annotated tag to release, for example v0.8.0"
+        required: true
+        type: string
+      prerelease:
+        description: "Publish as a pre-release"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-macos-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build_and_test:
+    name: Build and test tagged macOS release
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      release_version: ${{ steps.release_metadata.outputs.release_version }}
+      build_number: ${{ steps.release_metadata.outputs.build_number }}
+      release_commit: ${{ steps.release_metadata.outputs.release_commit }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      PYTHON_PKG_SHA256: d2c02d66a8b57370bfe414da12e8888ba73ded91d786bf9008e0554466e629c2
+
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate the release tag and version
+        id: release_metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must use stable SemVer form vMAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          if ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            echo "Tag $RELEASE_TAG does not exist in the repository." >&2
+            exit 1
+          fi
+          if [[ "$(git cat-file -t "refs/tags/$RELEASE_TAG")" != "tag" ]]; then
+            echo "Tag $RELEASE_TAG must be annotated, not lightweight." >&2
+            exit 1
+          fi
+
+          TAG_COMMIT="$(git rev-list -n 1 "$RELEASE_TAG")"
+          HEAD_COMMIT="$(git rev-parse HEAD)"
+          if [[ "$TAG_COMMIT" != "$HEAD_COMMIT" ]]; then
+            echo "Checked-out commit does not match $RELEASE_TAG." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$TAG_COMMIT" origin/main; then
+            echo "Tagged commit must already be part of origin/main." >&2
+            exit 1
+          fi
+
+          RELEASE_VERSION="${RELEASE_TAG#v}"
+          PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macos/Info.plist)"
+          BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' macos/Info.plist)"
+          if [[ "$PLIST_VERSION" != "$RELEASE_VERSION" ]]; then
+            echo "Tag $RELEASE_TAG does not match Info.plist version $PLIST_VERSION." >&2
+            exit 1
+          fi
+          if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "CFBundleVersion must be a positive integer." >&2
+            exit 1
+          fi
+
+          grep -Fq "version=\"$RELEASE_VERSION\"" trading_app/api.py
+          grep -Fq "CryptET-Terminal/$RELEASE_VERSION" trading_app/market_stream.py
+          grep -Fq ">v$RELEASE_VERSION<" web/index.html
+          grep -Fq "/styles.css?v=$RELEASE_VERSION" web/index.html
+          grep -Fq "/indicator_math.js?v=$RELEASE_VERSION" web/index.html
+          grep -Fq "/app.js?v=$RELEASE_VERSION" web/index.html
+
+          echo "release_version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "release_commit=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Select Xcode 26.2
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app/Contents/Developer
+
+      - name: Set up Node.js for frontend tests
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Install the locked Python.org runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PYTHON_PKG="$RUNNER_TEMP/python-3.14.0-macos11.pkg"
+          curl \
+            --fail \
+            --location \
+            --retry 3 \
+            --output "$PYTHON_PKG" \
+            "https://www.python.org/ftp/python/3.14.0/python-3.14.0-macos11.pkg"
+          echo "$PYTHON_PKG_SHA256  $PYTHON_PKG" | shasum -a 256 -c -
+          sudo installer -pkg "$PYTHON_PKG" -target /
+
+          PYTHON="/Library/Frameworks/Python.framework/Versions/3.14/bin/python3"
+          LOCK_REQUIREMENTS="$RUNNER_TEMP/embedded-python-requirements.txt"
+          awk '!/^python==/' macos/embedded-python.lock > "$LOCK_REQUIREMENTS"
+          "$PYTHON" -m pip install \
+            --disable-pip-version-check \
+            --no-deps \
+            --requirement "$LOCK_REQUIREMENTS"
+          "$PYTHON" --version
+
+      - name: Run release tests
+        env:
+          NODE_BINARY: node
+        run: |
+          /Library/Frameworks/Python.framework/Versions/3.14/bin/python3 \
+            -m unittest discover -s tests -v
+
+      - name: Build and verify the distributable application
+        run: ./scripts/build_macos_app.sh
+
+      - name: Recheck release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "dist/CryptET Trader.dmg"
+          test -f "dist/CryptET Trader-macOS-arm64.zip"
+          test -f "dist/SHA256SUMS"
+          (
+            cd dist
+            shasum -a 256 -c SHA256SUMS
+          )
+
+      - name: Preserve build artifacts in the workflow run
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: CryptET-Trader-${{ steps.release_metadata.outputs.release_version }}-macOS-arm64
+          path: |
+            dist/CryptET Trader.dmg
+            dist/CryptET Trader-macOS-arm64.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  publish:
+    name: Publish tagged macOS release
+    needs:
+      - build_and_test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_VERSION: ${{ needs.build_and_test.outputs.release_version }}
+      BUILD_NUMBER: ${{ needs.build_and_test.outputs.build_number }}
+      RELEASE_COMMIT: ${{ needs.build_and_test.outputs.release_commit }}
+
+    steps:
+      - name: Download the verified release artifacts
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: CryptET-Trader-${{ needs.build_and_test.outputs.release_version }}-macOS-arm64
+          path: dist
+
+      - name: Publish the immutable GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $RELEASE_TAG already exists; release artifacts are immutable." >&2
+            exit 1
+          fi
+
+          test -f "dist/CryptET Trader.dmg"
+          test -f "dist/CryptET Trader-macOS-arm64.zip"
+          test -f "dist/SHA256SUMS"
+          (
+            cd dist
+            sha256sum --check SHA256SUMS
+          )
+
+          RELEASE_ARGS=(
+            "$RELEASE_TAG"
+            "dist/CryptET Trader.dmg#CryptET Trader.dmg"
+            "dist/CryptET Trader-macOS-arm64.zip#CryptET Trader macOS arm64 ZIP"
+            "dist/SHA256SUMS#SHA-256 checksums"
+            --verify-tag
+            --target "$RELEASE_COMMIT"
+            --title "CryptET Trader $RELEASE_VERSION (build $BUILD_NUMBER)"
+            --generate-notes
+            --notes "Apple Silicon, macOS 14+. Ad-hoc signed and not notarized; verify SHA256SUMS before installation."
+          )
+          if [[ "$PRERELEASE" == "true" ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${RELEASE_ARGS[@]}"
