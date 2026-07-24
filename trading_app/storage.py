@@ -1,0 +1,548 @@
+"""Small SQLite-backed audit store for signals and terminal events.
+
+The store intentionally never accepts or persists exchange credentials.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class AuditStore:
+    """Persist normalized signals and user-visible audit events."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(self.path, check_same_thread=False)
+        self._connection.row_factory = sqlite3.Row
+        self._initialize()
+
+    def _initialize(self) -> None:
+        with self._lock, self._connection:
+            self._connection.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                PRAGMA foreign_keys=ON;
+                CREATE TABLE IF NOT EXISTS signals (
+                    source_id TEXT PRIMARY KEY,
+                    pair TEXT NOT NULL,
+                    received_at TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    details_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS copy_arms (
+                    pair TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL,
+                    armed_after TEXT NOT NULL,
+                    baseline_source_id TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS manual_order_intents (
+                    intent_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    execution_mode TEXT NOT NULL,
+                    pair TEXT NOT NULL,
+                    client_order_id TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL,
+                    reserved_notional TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    error TEXT
+                );
+                """
+            )
+            copy_arm_columns = {
+                row["name"]
+                for row in self._connection.execute(
+                    "PRAGMA table_info(copy_arms)"
+                ).fetchall()
+            }
+            if "baseline_source_id" not in copy_arm_columns:
+                self._connection.execute(
+                    "ALTER TABLE copy_arms ADD COLUMN baseline_source_id TEXT"
+                )
+
+    def add_signal(
+        self,
+        source_id: str,
+        pair: str,
+        payload: dict[str, Any],
+        *,
+        status: str = "received",
+        error: str | None = None,
+    ) -> bool:
+        """Insert a signal once; return ``False`` for a duplicate source id."""
+
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """
+                INSERT OR IGNORE INTO signals
+                    (source_id, pair, received_at, status, payload_json, error)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    source_id,
+                    pair,
+                    utc_now_iso(),
+                    status,
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    error,
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def update_signal_status(
+        self, source_id: str, status: str, error: str | None = None
+    ) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE signals SET status = ?, error = ? WHERE source_id = ?",
+                (status, error, source_id),
+            )
+
+    def update_signal_execution(
+        self,
+        source_id: str,
+        *,
+        reserved_notional: str | None = None,
+        execution_mode: str | None = None,
+        client_order_id: str | None = None,
+        exchange_order_id: str | None = None,
+        position_id: str | None = None,
+    ) -> None:
+        """Persist credential-free identifiers needed for safe reconciliation."""
+
+        changes = {
+            key: value
+            for key, value in {
+                "reserved_notional": reserved_notional,
+                "execution_mode": execution_mode,
+                "client_order_id": client_order_id,
+                "exchange_order_id": exchange_order_id,
+                "position_id": position_id,
+            }.items()
+            if value is not None
+        }
+        if not changes:
+            return
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT payload_json FROM signals WHERE source_id = ?", (source_id,)
+            ).fetchone()
+            if row is None:
+                return
+            payload = json.loads(row["payload_json"])
+            payload.update(changes)
+            self._connection.execute(
+                "UPDATE signals SET payload_json = ? WHERE source_id = ?",
+                (
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    source_id,
+                ),
+            )
+
+    def update_signal_provider_state(
+        self,
+        source_id: str,
+        *,
+        provider_state: str,
+        checked_at: str,
+        entry_price: str | None = None,
+        exit_price: str | None = None,
+        result_points: str | None = None,
+    ) -> None:
+        """Persist a sanitized lifecycle observation from the CryptET page."""
+
+        clean_state = str(provider_state).strip().lower()
+        if clean_state not in {
+            "active",
+            "executed",
+            "cancelled",
+            "delayed",
+            "unknown",
+        }:
+            raise ValueError("invalid provider state")
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT payload_json FROM signals WHERE source_id = ?", (source_id,)
+            ).fetchone()
+            if row is None:
+                return
+            payload = json.loads(row["payload_json"])
+            payload.update(
+                {
+                    "provider_state": clean_state,
+                    "provider_checked_at": str(checked_at),
+                    "provider_entry_price": entry_price,
+                    "provider_exit_price": exit_price,
+                    "provider_result_points": result_points,
+                }
+            )
+            self._connection.execute(
+                "UPDATE signals SET payload_json = ? WHERE source_id = ?",
+                (
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    source_id,
+                ),
+            )
+
+    def has_signal(self, source_id: str) -> bool:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT 1 FROM signals WHERE source_id = ? LIMIT 1", (source_id,)
+            ).fetchone()
+        return row is not None
+
+    def list_signals(self, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = min(max(int(limit), 1), 500)
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT source_id, pair, received_at, status, payload_json, error
+                FROM signals ORDER BY received_at DESC LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [self._signal_row(row) for row in rows]
+
+    def list_signals_by_status(self, status: str) -> list[dict[str, Any]]:
+        """Return every outstanding signal with an exact status.
+
+        This intentionally has no arbitrary display limit: provider deadlines are
+        safety obligations and must not disappear behind newer history rows.
+        """
+
+        clean_status = str(status).strip()
+        if not clean_status or len(clean_status) > 40:
+            raise ValueError("invalid signal status")
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT source_id, pair, received_at, status, payload_json, error
+                FROM signals WHERE status = ? ORDER BY received_at ASC
+                """,
+                (clean_status,),
+            ).fetchall()
+        return [self._signal_row(row) for row in rows]
+
+    def list_signals_for_pair(
+        self, pair: str, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Return newest-first CryptET history for one normalized pair."""
+
+        symbol = str(pair).strip().upper()
+        if not 5 <= len(symbol) <= 24 or not symbol.isalnum():
+            raise ValueError("invalid trading pair")
+        safe_limit = min(max(int(limit), 1), 500)
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT source_id, pair, received_at, status, payload_json, error
+                FROM signals
+                WHERE pair = ?
+                ORDER BY received_at DESC
+                LIMIT ?
+                """,
+                (symbol, safe_limit),
+            ).fetchall()
+        return [self._signal_row(row) for row in rows]
+
+    def set_copy_arm(
+        self,
+        pair: str,
+        *,
+        enabled: bool,
+        armed_after: str,
+        baseline_source_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist one pair's copy selection without storing any credential."""
+
+        symbol = str(pair).strip().upper()
+        if not 5 <= len(symbol) <= 24 or not symbol.isalnum():
+            raise ValueError("invalid trading pair")
+        try:
+            parsed = datetime.fromisoformat(str(armed_after))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid arm timestamp") from exc
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        trusted_timestamp = parsed.astimezone(UTC).isoformat()
+        updated_at = utc_now_iso()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO copy_arms
+                    (pair, enabled, armed_after, baseline_source_id, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(pair) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    armed_after = excluded.armed_after,
+                    baseline_source_id = excluded.baseline_source_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    symbol,
+                    int(bool(enabled)),
+                    trusted_timestamp,
+                    str(baseline_source_id).strip() or None
+                    if baseline_source_id is not None
+                    else None,
+                    updated_at,
+                ),
+            )
+        return {
+            "symbol": symbol,
+            "pair": symbol,
+            "enabled": bool(enabled),
+            "armed_after": trusted_timestamp,
+            "baseline_source_id": (
+                str(baseline_source_id).strip() or None
+                if baseline_source_id is not None
+                else None
+            ),
+            "skip_current": True,
+            "updated_at": updated_at,
+        }
+
+    def get_copy_arm(self, pair: str) -> dict[str, Any] | None:
+        symbol = str(pair).strip().upper()
+        if not 5 <= len(symbol) <= 24 or not symbol.isalnum():
+            raise ValueError("invalid trading pair")
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT pair, enabled, armed_after, baseline_source_id, updated_at
+                FROM copy_arms WHERE pair = ?
+                """,
+                (symbol,),
+            ).fetchone()
+        return None if row is None else self._copy_arm_row(row)
+
+    def list_copy_arms(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT pair, enabled, armed_after, baseline_source_id, updated_at
+                FROM copy_arms ORDER BY pair ASC
+                """
+            ).fetchall()
+        return [self._copy_arm_row(row) for row in rows]
+
+    @staticmethod
+    def _copy_arm_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "symbol": row["pair"],
+            "pair": row["pair"],
+            "enabled": bool(row["enabled"]),
+            "armed_after": row["armed_after"],
+            "baseline_source_id": row["baseline_source_id"],
+            "skip_current": True,
+            "updated_at": row["updated_at"],
+        }
+
+    def add_manual_order_intent(
+        self,
+        intent_id: str,
+        *,
+        execution_mode: str,
+        pair: str,
+        client_order_id: str,
+        reserved_notional: str,
+        payload: dict[str, Any],
+        status: str = "submitting",
+    ) -> None:
+        """Durably reserve one manual external mutation before it is attempted."""
+
+        now = utc_now_iso()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO manual_order_intents
+                    (intent_id, created_at, updated_at, execution_mode, pair,
+                     client_order_id, status, reserved_notional, payload_json, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    str(intent_id),
+                    now,
+                    now,
+                    str(execution_mode),
+                    str(pair),
+                    str(client_order_id),
+                    str(status),
+                    str(reserved_notional),
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+
+    def update_manual_order_intent(
+        self,
+        intent_id: str,
+        status: str,
+        *,
+        error: str | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock, self._connection:
+            if result is not None:
+                row = self._connection.execute(
+                    """
+                    SELECT payload_json FROM manual_order_intents
+                    WHERE intent_id = ?
+                    """,
+                    (str(intent_id),),
+                ).fetchone()
+                if row is not None:
+                    payload = json.loads(row["payload_json"])
+                    payload["result"] = result
+                    self._connection.execute(
+                        """
+                        UPDATE manual_order_intents
+                        SET updated_at = ?, status = ?, error = ?, payload_json = ?
+                        WHERE intent_id = ?
+                        """,
+                        (
+                            utc_now_iso(),
+                            str(status),
+                            error,
+                            json.dumps(
+                                payload,
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ),
+                            str(intent_id),
+                        ),
+                    )
+                    return
+            self._connection.execute(
+                """
+                UPDATE manual_order_intents
+                SET updated_at = ?, status = ?, error = ?
+                WHERE intent_id = ?
+                """,
+                (utc_now_iso(), str(status), error, str(intent_id)),
+            )
+
+    def list_manual_order_intents(
+        self, statuses: tuple[str, ...] | None = None
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if statuses:
+                placeholders = ",".join("?" for _ in statuses)
+                rows = self._connection.execute(
+                    f"""
+                    SELECT * FROM manual_order_intents
+                    WHERE status IN ({placeholders})
+                    ORDER BY created_at ASC
+                    """,
+                    tuple(str(item) for item in statuses),
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    """
+                    SELECT * FROM manual_order_intents
+                    ORDER BY created_at DESC
+                    """
+                ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            payload.update(
+                {
+                    "intent_id": row["intent_id"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "execution_mode": row["execution_mode"],
+                    "pair": row["pair"],
+                    "client_order_id": row["client_order_id"],
+                    "status": row["status"],
+                    "reserved_notional": row["reserved_notional"],
+                    "error": row["error"],
+                }
+            )
+            items.append(payload)
+        return items
+
+    @staticmethod
+    def _signal_row(row: sqlite3.Row) -> dict[str, Any]:
+        payload = json.loads(row["payload_json"])
+        payload.update(
+            {
+                "source_id": row["source_id"],
+                "pair": row["pair"],
+                "received_at": row["received_at"],
+                "status": row["status"],
+                "error": row["error"],
+            }
+        )
+        return payload
+
+    def add_event(
+        self,
+        level: str,
+        kind: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ) -> int:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """
+                INSERT INTO events
+                    (created_at, level, kind, message, details_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    utc_now_iso(),
+                    level,
+                    kind,
+                    message,
+                    json.dumps(details or {}, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def list_events(self, limit: int = 200) -> list[dict[str, Any]]:
+        safe_limit = min(max(int(limit), 1), 1000)
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT id, created_at, level, kind, message, details_json
+                FROM events ORDER BY id DESC LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "created_at": row["created_at"],
+                "level": row["level"],
+                "kind": row["kind"],
+                "message": row["message"],
+                "details": json.loads(row["details_json"]),
+            }
+            for row in rows
+        ]
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
