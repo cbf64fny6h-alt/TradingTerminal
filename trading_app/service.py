@@ -1614,8 +1614,16 @@ class TerminalService:
             control_generation = self._control_generation
         if config.mode is TradingMode.LIVE and confirmation != "LIVE":
             raise TerminalServiceError("Для Live-режима введите LIVE")
-        if not self._has_credentials(self.cryptet_credentials):
-            raise TerminalServiceError("Сначала сохраните учётную запись CryptET Premium")
+        # Premium обязателен только для Live.  В Paper и VST терминал работает
+        # по публичному источнику CryptET (RSS + открытые страницы сигналов):
+        # ``_poll_source`` сам выбирает публичный путь, когда сессии Premium нет.
+        # Это позволяет обкатать копирование на бесплатных сигналах без подписки,
+        # не ослабляя требования к реальным деньгам.
+        premium_configured = self._has_credentials(self.cryptet_credentials)
+        if config.mode is TradingMode.LIVE and not premium_configured:
+            raise TerminalServiceError(
+                "Для Live-режима сначала сохраните учётную запись CryptET Premium"
+            )
         if config.mode is not TradingMode.PAPER and not self._has_credentials(
             self._bingx_store(config.mode)
         ):
@@ -1634,10 +1642,13 @@ class TerminalService:
                     )
                 self._kill_switch = False
                 self._automation_enabled = True
+        # В журнале явно видно, из какого источника пришёл бы сигнал: на
+        # публичных сигналах состав и время выхода отличаются от Premium.
+        source_label = "Premium" if premium_configured else "публичный источник"
         self.audit_store.add_event(
             "warning" if config.mode is TradingMode.LIVE else "info",
             "automation",
-            f"Автоторговля включена ({config.mode.value})",
+            f"Автоторговля включена ({config.mode.value}, {source_label})",
         )
 
     def stop_automation(self) -> None:

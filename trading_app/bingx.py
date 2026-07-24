@@ -561,7 +561,13 @@ class BingXClient:
         body: bytes | None = None,
         authenticated: bool,
         content_type: str | None = None,
+        rebuild_query: Callable[[], str] | None = None,
     ) -> Any:
+        # ``rebuild_query`` пересобирает строку запроса перед каждой попыткой.
+        # Это нужно подписанным GET: подпись BingX включает ``timestamp``, а
+        # сервер отвергает его, если он старше ``recvWindow`` (<= 5 c).  Таймаут
+        # первого домена (до 60 c) заведомо больше этого окна, поэтому переносить
+        # на резервный домен ту же готовую подпись бессмысленно — её отклонят.
         if not path.startswith("/openApi/") or "?" in path or "#" in path:
             raise ValueError("unsafe BingX API path")
         headers = {
@@ -576,6 +582,9 @@ class BingXClient:
 
         last_network_error: BingXNetworkError | None = None
         for base_url in self.base_urls:
+            if rebuild_query is not None:
+                # Свежие timestamp и подпись для каждой попытки.
+                query = rebuild_query()
             url = f"{base_url}{path}"
             if query:
                 url = f"{url}?{query}"
@@ -593,16 +602,31 @@ class BingXClient:
         assert last_network_error is not None
         raise last_network_error
 
-    def _signed_request(
-        self, method: str, path: str, params: Mapping[str, Any] | None = None
-    ) -> Any:
-        all_params = dict(params or {})
+    def _sign(
+        self, params: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], str, str]:
+        """Добавить recvWindow/timestamp и подписать набор параметров.
+
+        Возвращает (параметры, каноническая строка, подпись).  Вызывается
+        отдельно на каждую сетевую попытку, потому что ``timestamp`` живёт
+        не дольше ``recvWindow``.
+        """
+
+        all_params = dict(params)
         all_params["recvWindow"] = self.recv_window
         all_params["timestamp"] = int(self._clock_ms())
         canonical = build_canonical_parameters(all_params)
-        signature = hmac_sha256(self._api_secret, canonical)
+        return all_params, canonical, hmac_sha256(self._api_secret, canonical)
+
+    def _signed_request(
+        self, method: str, path: str, params: Mapping[str, Any] | None = None
+    ) -> Any:
+        base_params = dict(params or {})
         upper_method = method.upper()
         if upper_method == "POST":
+            # POST не переотправляется на резервный домен (запись могла уже
+            # дойти до биржи), поэтому подпись считается ровно один раз.
+            _, canonical, signature = self._sign(base_params)
             body = f"{canonical}&signature={signature}".encode("utf-8")
             return self._request_with_failover(
                 upper_method,
@@ -613,9 +637,16 @@ class BingXClient:
             )
         if upper_method not in {"GET", "DELETE"}:
             raise ValueError("signed BingX method must be GET, POST, or DELETE")
-        query = _encode_query_values(all_params, signature)
+
+        def build_query() -> str:
+            all_params, _, signature = self._sign(base_params)
+            return _encode_query_values(all_params, signature)
+
         return self._request_with_failover(
-            upper_method, path, query=query, authenticated=True
+            upper_method,
+            path,
+            authenticated=True,
+            rebuild_query=build_query,
         )
 
     def _public_get(

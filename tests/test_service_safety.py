@@ -314,16 +314,46 @@ class TerminalServiceSafetyTests(unittest.TestCase):
         self.assertIn("общей экспозиции", signals[second.source_id]["error"])
         self.assertEqual(self.market.futures_calls, ["BTCUSDT"])
 
-    def test_automation_defaults_off_and_requires_credentials(self) -> None:
+    def test_automation_defaults_off_and_starts_on_public_source_in_paper(
+        self,
+    ) -> None:
+        # Paper обкатывается на бесплатных сигналах: подписка CryptET Premium
+        # для запуска не нужна, автоторговля всё равно выключена по умолчанию.
         service = self._service()
         self.assertFalse(service.status()["automation"]["enabled"])
 
-        with self.assertRaisesRegex(TerminalServiceError, "CryptET Premium"):
-            service.start_automation()
-
-        self.cryptet_store.set_credentials("premium-user", "premium-password")
         service.start_automation()
         self.assertTrue(service.status()["automation"]["enabled"])
+
+        started = [
+            item
+            for item in self.audit_store.list_events()
+            if item["kind"] == "automation"
+        ][0]
+        self.assertIn("публичный источник", started["message"])
+
+    def test_paper_automation_reports_premium_source_when_configured(self) -> None:
+        service = self._service()
+        self.cryptet_store.set_credentials("premium-user", "premium-password")
+
+        service.start_automation()
+        self.assertTrue(service.status()["automation"]["enabled"])
+
+        started = [
+            item
+            for item in self.audit_store.list_events()
+            if item["kind"] == "automation"
+        ][0]
+        self.assertIn("Premium", started["message"])
+
+    def test_live_automation_still_requires_premium_account(self) -> None:
+        # Реальные деньги остаются на прежнем контракте: без Premium не стартуем.
+        service = self._service(AppConfig(mode=TradingMode.LIVE))
+        self.bingx_stores["live"].set_credentials("api-key", "api-secret")
+
+        with self.assertRaisesRegex(TerminalServiceError, "CryptET Premium"):
+            service.start_automation("LIVE")
+        self.assertFalse(service.status()["automation"]["enabled"])
 
     def test_live_automation_requires_exact_confirmation_and_both_keys(self) -> None:
         service = self._service(AppConfig(mode=TradingMode.LIVE))

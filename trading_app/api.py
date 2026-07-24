@@ -9,7 +9,12 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -42,6 +47,8 @@ from .ui_preferences import UIPreferencesStoreError
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 SESSION_COOKIE = "cryptet_terminal_session"
+# Имя одноразового параметра начальной выдачи сессии (см. middleware ниже).
+SESSION_QUERY_PARAMETER = "session"
 CONTENT_SECURITY_POLICY = "; ".join(
     (
         "default-src 'none'",
@@ -127,6 +134,7 @@ def create_app(
 
         header_token = request.headers.get("x-terminal-session", "")
         cookie_token = request.cookies.get(SESSION_COOKIE, "")
+        query_token = request.query_params.get(SESSION_QUERY_PARAMETER, "")
         header_authenticated = bool(
             session_token
             and header_token
@@ -137,12 +145,42 @@ def create_app(
             and cookie_token
             and hmac.compare_digest(cookie_token, session_token)
         )
+        query_authenticated = bool(
+            session_token
+            and query_token
+            and hmac.compare_digest(query_token, session_token)
+        )
 
         host = (request.url.hostname or "").lower()
         header_value = request.headers.get("host", "")
         header_host = (urlsplit(f"//{header_value}").hostname or "").lower()
         if host not in LOCAL_HOSTS or header_host not in LOCAL_HOSTS:
             return reject("Терминал доступен только локально")
+
+        # Обмен токена из строки запроса на httpOnly-cookie.  Нативная оболочка
+        # ставит заголовок сама, а обычный браузер задать его не может — поэтому
+        # режим разработки передаёт тот же секрет один раз через URL.  Сразу
+        # после обмена делаем redirect на чистый путь, чтобы токен не оседал в
+        # адресной строке, истории и заголовке Referer.  Разрешено только для
+        # GET по не-API пути: на /api/* токен в URL не принимается никогда.
+        if (
+            session_token is not None
+            and query_authenticated
+            and request.method == "GET"
+            and not api_response
+        ):
+            clean_url = request.url.remove_query_params(SESSION_QUERY_PARAMETER)
+            redirect = RedirectResponse(str(clean_url), status_code=303)
+            redirect.set_cookie(
+                key=SESSION_COOKIE,
+                value=session_token,
+                httponly=True,
+                secure=False,
+                samesite="strict",
+                path="/",
+            )
+            redirect.headers["Cache-Control"] = "no-store"
+            return _apply_security_headers(redirect, api_response=False)
 
         if session_token is not None and not (
             header_authenticated or cookie_authenticated

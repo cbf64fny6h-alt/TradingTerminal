@@ -6,7 +6,9 @@ The store intentionally never accepts or persists exchange credentials.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,11 +24,34 @@ class AuditStore:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # AuditStore обычно создаёт каталог данных первым (см.
+        # ``create_default_service``), поэтому режим 0700 задаётся именно здесь:
+        # более поздний ``mkdir(mode=0o700)`` в других хранилищах уже не
+        # сработает на существующем каталоге.
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = threading.RLock()
         self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._initialize()
+        self._restrict_permissions()
+
+    def _restrict_permissions(self) -> None:
+        """Оставить журнал читаемым только владельцу.
+
+        В журнале нет секретов, но есть полная торговая история (пары, объёмы,
+        плечо, цены входа, PnL).  Остальные хранилища проекта пишутся с 0600 —
+        WAL и SHM создаёт сам SQLite, поэтому их права выставляются отдельно.
+        """
+
+        for suffix in ("", "-wal", "-shm"):
+            candidate = self.path.with_name(self.path.name + suffix)
+            try:
+                if candidate.exists():
+                    os.chmod(candidate, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                # Права — это защита в глубину: сам каталог уже 0700, поэтому
+                # файловая система без POSIX-прав не должна ронять терминал.
+                continue
 
     def _initialize(self) -> None:
         with self._lock, self._connection:
