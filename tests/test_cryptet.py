@@ -2,8 +2,11 @@ import unittest
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from urllib.request import Request
+
 from trading_app.cryptet import (
     CryptETClient,
+    CryptETRedirectHandler,
     CryptETNetworkError,
     CryptETParseError,
     parse_rss,
@@ -169,6 +172,41 @@ class CryptETParserTests(unittest.TestCase):
         with self.assertRaises(CryptETNetworkError):
             client.fetch_signal("https://example.com/signals/one/btc_usdt/1")
         self.assertFalse(called)
+
+
+class CryptETRedirectHandlerTests(unittest.TestCase):
+    """Редирект не должен уводить читатель сигналов с домена CryptET."""
+
+    def _redirect_to(self, target: str):
+        handler = CryptETRedirectHandler()
+        request = Request("https://cryptet.com/ru/signals/one/btc_usdt/1")
+        return handler.redirect_request(
+            request, None, 302, "Found", {"location": target}, target
+        )
+
+    def test_same_host_redirect_is_followed(self) -> None:
+        # Локализованный путь -> канонический: этот переход обязан работать.
+        followed = self._redirect_to(
+            "https://cryptet.com/signals/one/btc_usdt/1"
+        )
+        self.assertIsNotNone(followed)
+
+    def test_www_host_redirect_is_followed(self) -> None:
+        followed = self._redirect_to(
+            "https://www.cryptet.com/ru/signals/one/btc_usdt/1"
+        )
+        self.assertIsNotNone(followed)
+
+    def test_foreign_host_redirect_is_blocked(self) -> None:
+        # Иначе проверка домена обходится одним ответом 302.
+        self.assertIsNone(
+            self._redirect_to("https://evil.example/signals/one/btc_usdt/1")
+        )
+
+    def test_downgrade_to_http_is_blocked(self) -> None:
+        self.assertIsNone(
+            self._redirect_to("http://cryptet.com/ru/signals/one/btc_usdt/1")
+        )
 
 
 if __name__ == "__main__":

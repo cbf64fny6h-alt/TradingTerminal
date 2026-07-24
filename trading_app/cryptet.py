@@ -15,7 +15,12 @@ from html.parser import HTMLParser
 from typing import Callable, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse, urlunparse
-from urllib.request import OpenerDirector, Request, build_opener
+from urllib.request import (
+    HTTPRedirectHandler,
+    OpenerDirector,
+    Request,
+    build_opener,
+)
 
 from .models import Side, Signal, TradingModelError
 
@@ -24,6 +29,40 @@ DEFAULT_BASE_URL = "https://cryptet.com"
 DEFAULT_RSS_URL = "https://cryptet.com/ru/signals/rss"
 DEFAULT_USER_AGENT = "CryptET-Terminal/0.1 (+local signal reader)"
 _MAX_RESPONSE_BYTES = 2_000_000
+CRYPTET_HOSTS = frozenset({"cryptet.com", "www.cryptet.com"})
+
+
+class CryptETRedirectHandler(HTTPRedirectHandler):
+    """Разрешать редиректы только внутри HTTPS-домена CryptET.
+
+    Полностью запретить их нельзя: вход в Premium определяет успех по конечному
+    URL после редиректа, а публичные ссылки на сигналы переезжают между
+    локализованными и каноническими путями.  Но допускать переход на чужой хост
+    тоже нельзя — иначе проверка домена в ``_validate_signal_url`` обходится
+    одним ответом 302, и парсер сигналов получит стороннюю страницу.
+    """
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> Request | None:
+        parsed = urlparse(newurl)
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in (
+            CRYPTET_HOSTS
+        ):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def build_cryptet_opener() -> OpenerDirector:
+    """Собрать opener, который не выходит за пределы домена CryptET."""
+
+    return build_opener(CryptETRedirectHandler())
 
 
 class CryptETError(RuntimeError):
@@ -117,7 +156,7 @@ class CryptETClient:
         self.base_url = str(base_url).rstrip("/")
         self.timeout = float(timeout)
         self.user_agent = str(user_agent).strip() or DEFAULT_USER_AGENT
-        self.opener = opener or build_opener()
+        self.opener = opener or build_cryptet_opener()
         self.fetcher = fetcher
 
     def discover_references(self, *, limit: int | None = None) -> list[SignalReference]:

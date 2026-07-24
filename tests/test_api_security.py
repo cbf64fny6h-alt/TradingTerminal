@@ -66,7 +66,12 @@ class LocalAPISecurityTests(unittest.TestCase):
 
     @staticmethod
     async def _request(
-        app, method: str, path: str, headers=None, body: bytes = b""
+        app,
+        method: str,
+        path: str,
+        headers=None,
+        body: bytes = b"",
+        query: str = "",
     ):
         messages = []
         request_sent = False
@@ -97,7 +102,7 @@ class LocalAPISecurityTests(unittest.TestCase):
             "scheme": "http",
             "path": path,
             "raw_path": path.encode(),
-            "query_string": b"",
+            "query_string": query.encode(),
             "root_path": "",
             "headers": encoded_headers,
             "client": ("127.0.0.1", 12345),
@@ -122,6 +127,57 @@ class LocalAPISecurityTests(unittest.TestCase):
         )
         self.assertEqual(status, 403)
         self.assertNotIn(self.token.encode(), body)
+
+    def test_query_token_is_exchanged_for_a_cookie_and_stripped(self) -> None:
+        """Режим разработки: браузер не может поставить заголовок сам.
+
+        Токен принимается один раз из строки запроса, обменивается на
+        httpOnly-cookie, после чего адрес очищается через redirect — чтобы
+        секрет не оседал в истории браузера и в заголовке Referer.
+        """
+
+        status, headers, _ = asyncio.run(
+            self._request(
+                self.app, "GET", "/", query=f"session={self.token}"
+            )
+        )
+
+        self.assertEqual(status, 303)
+        # Redirect ведёт на тот же путь уже без токена.
+        self.assertNotIn("session=", headers["location"])
+        cookie = headers["set-cookie"]
+        self.assertIn(f"cryptet_terminal_session={self.token}", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=strict", cookie)
+
+    def test_query_token_is_never_accepted_on_the_api_surface(self) -> None:
+        # На /api/* токен в URL не работает: там его негде безопасно спрятать.
+        status, _, _ = asyncio.run(
+            self._request(
+                self.app, "GET", "/api/status", query=f"session={self.token}"
+            )
+        )
+        self.assertEqual(status, 403)
+
+    def test_wrong_query_token_is_rejected(self) -> None:
+        status, _, _ = asyncio.run(
+            self._request(self.app, "GET", "/", query=f"session={'b' * 64}")
+        )
+        self.assertEqual(status, 403)
+
+    def test_query_token_does_not_authorize_a_mutation(self) -> None:
+        # Обмен разрешён только для GET: POST с токеном в URL был бы удобной
+        # мишенью для чужой ссылки, открытой в браузере пользователя.
+        status, _, _ = asyncio.run(
+            self._request(
+                self.app,
+                "POST",
+                "/api/poll",
+                headers={"X-Terminal-Request": "1"},
+                query=f"session={self.token}",
+            )
+        )
+        self.assertEqual(status, 403)
 
     def test_bootstrap_header_sets_http_only_session_cookie(self) -> None:
         bootstrap_status, headers, _ = asyncio.run(

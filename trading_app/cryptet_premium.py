@@ -14,6 +14,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
+from .cryptet import CryptETRedirectHandler
+
 
 BASE_URL = "https://cryptet.com"
 LOGIN_PAGE = f"{BASE_URL}/ru/login/index"
@@ -43,8 +45,11 @@ class CryptETPremiumSession:
         self._password = password
         self.timeout = timeout
         self._cookie_jar = http.cookiejar.CookieJar()
+        # Тот же ограничитель редиректов, что и у публичного клиента: сессионная
+        # cookie не должна уехать на посторонний хост по ответу 302.
         self._opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self._cookie_jar)
+            urllib.request.HTTPCookieProcessor(self._cookie_jar),
+            CryptETRedirectHandler(),
         )
         self._lock = threading.RLock()
         self._authenticated = False

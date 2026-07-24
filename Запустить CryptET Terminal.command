@@ -22,15 +22,9 @@ if ! .venv/bin/python -c 'import fastapi, uvicorn' 2>/dev/null; then
   .venv/bin/python -m pip install -r requirements.txt
 fi
 
-(
-  for _ in {1..60}; do
-    if curl -fsS http://127.0.0.1:8765/api/status >/dev/null 2>&1; then
-      open http://127.0.0.1:8765
-      exit 0
-    fi
-    sleep 0.25
-  done
-) &
-
+# Браузер открывает сам run_terminal.py: адрес содержит одноразовый токен
+# сессии, который здесь неизвестен. Прежняя проверка через /api/status больше
+# не подходит — без токена локальный API отвечает 403, и это правильно.
 echo "CryptET Trader запускается. Для остановки нажмите Ctrl+C."
+echo "Если браузер не откроется сам, используйте адрес, напечатанный ниже."
 exec .venv/bin/python run_terminal.py
