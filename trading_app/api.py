@@ -34,6 +34,7 @@ from .schemas import (
     CredentialsInput,
     CryptETCredentialsInput,
     FuturesOrderInput,
+    ForceCloseSignalInput,
     KillSwitchInput,
     PositionProtectionInput,
     ProfileInput,
@@ -148,7 +149,7 @@ def create_app(
 
     application = FastAPI(
         title="CryptET Local Terminal",
-        version="0.8.1",
+        version="0.9.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -505,6 +506,23 @@ def create_app(
                 terminal.copy_history, symbol, limit
             )
         }
+
+    @application.get("/api/copy/signal-cards")
+    async def copy_signal_cards(limit: int = 100):
+        status = terminal.status()
+        return {
+            "server_time": status.get("server_time"),
+            "items": await run_in_threadpool(terminal.copy_signal_cards, limit),
+        }
+
+    @application.post("/api/copy/signals/force-close")
+    async def force_close_signal(payload: ForceCloseSignalInput):
+        signal = await run_in_threadpool(
+            terminal.force_close_signal,
+            payload.source_id,
+            payload.confirmation,
+        )
+        return {"ok": True, "signal": signal, "action": signal}
 
     @application.post("/api/poll")
     async def poll_now():

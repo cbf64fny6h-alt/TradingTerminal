@@ -120,6 +120,12 @@
     copyArms: new Map(),
     activeCopySymbol: null,
     copyHistory: new Map(),
+    copySignalCards: [],
+    flippedCopySignals: new Set(),
+    pendingCopyArmSymbols: new Set(),
+    copySignalRenderSignature: null,
+    copyCountdownTimer: null,
+    pendingCopyForceClose: null,
     copyCandles: [],
     terminalInitialized: false
   };
@@ -127,6 +133,8 @@
   const $ = (id) => document.getElementById(id);
   const numberFormatter = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 8 });
   const moneyFormatter = new Intl.NumberFormat('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const signalCardMath = globalThis.CryptETSignalCards;
+  if (!signalCardMath) throw new Error('Модуль карточек сигналов не загружен');
 
   class ApiError extends Error {
     constructor(message, status = 0) {
@@ -413,6 +421,10 @@
   function formatNumber(value, fallback = '—') {
     const number = Number(value);
     return Number.isFinite(number) ? numberFormatter.format(number) : fallback;
+  }
+
+  function formatOptionalNumber(value, fallback = '—') {
+    return nullableNumber(value) === null ? fallback : formatNumber(value, fallback);
   }
 
   function formatMoney(value, signed = false) {
@@ -862,6 +874,7 @@
     if (!state.signals.length) {
       body.innerHTML = '<tr class="empty-row"><td colspan="7">Сигналы пока не получены</td></tr>';
       syncCopyHistoryFromSignals();
+      if (state.terminalInitialized) renderCopySignalCards();
       return;
     }
 
@@ -879,6 +892,7 @@
       </tr>`;
     }).join('');
     syncCopyHistoryFromSignals();
+    if (state.terminalInitialized) renderCopySignalCards();
   }
 
   function positionReferencePrice(item, symbol = null) {
@@ -918,6 +932,7 @@
 
   function renderPositions(items) {
     state.positions = Array.isArray(items) ? items : [];
+    if (state.terminalInitialized) renderCopySignalCards();
     const body = $('positionsBody');
     setText('positionsCount', String(state.positions.length));
     setText('metricPositions', String(state.positions.length));
@@ -958,6 +973,7 @@
 
   function renderOrders(items) {
     state.orders = Array.isArray(items) ? items : [];
+    if (state.terminalInitialized) renderCopySignalCards();
     const body = $('ordersBody');
     setText('ordersCount', String(state.orders.length));
     setText('metricOrders', String(state.orders.length));
@@ -1036,9 +1052,26 @@
     return payload;
   }
 
+  async function loadCopySignalCards() {
+    try {
+      const payload = await api('/copy/signal-cards', { timeout: 7_000 });
+      state.copySignalCards = itemsFrom(payload);
+      renderCopySignalCards();
+      return payload;
+    } catch (error) {
+      if (![404, 405, 501].includes(error.status)) {
+        /* Preserve the last coherent dashboard snapshot on a transient backend failure. */
+        return null;
+      }
+      state.copySignalCards = [];
+      renderCopySignalCards();
+      return null;
+    }
+  }
+
   async function pollSignalSource() {
     await api('/poll', { method: 'POST', body: {} });
-    return Promise.all([loadStatus({ silent: true }), loadSignals()]);
+    return Promise.all([loadStatus({ silent: true }), loadSignals(), loadCopySignalCards()]);
   }
 
   async function loadPositions() {
@@ -1203,7 +1236,7 @@
     state.isRefreshing = true;
     try {
       await Promise.allSettled([
-        loadStatus({ silent: true }), loadSignals(), loadPositions(), loadOrders(), loadBalances(), loadAccountSummary()
+        loadStatus({ silent: true }), loadSignals(), loadCopySignalCards(), loadPositions(), loadOrders(), loadBalances(), loadAccountSummary()
       ]);
     } finally {
       state.isRefreshing = false;
@@ -1215,7 +1248,7 @@
     button.classList.add('is-loading');
     button.disabled = true;
     const results = await Promise.allSettled([
-      loadStatus({ silent: true }), loadConfig(), loadSignals(), loadPositions(), loadOrders(), loadBalances(), loadAccountSummary(), loadEvents()
+      loadStatus({ silent: true }), loadConfig(), loadSignals(), loadCopySignalCards(), loadPositions(), loadOrders(), loadBalances(), loadAccountSummary(), loadEvents()
     ]);
     button.classList.remove('is-loading');
     button.disabled = false;
@@ -4394,8 +4427,9 @@
   }
 
   function marginModeLabel(value) {
-    if (value === 'Cross') return 'Кросс';
-    if (value === 'Separate') return 'Раздельная изолированная';
+    const normalized = String(value || '').trim().toLowerCase();
+    if (normalized === 'cross') return 'Кросс';
+    if (normalized === 'separate') return 'Раздельная изолированная';
     return 'Изолированная';
   }
 
@@ -4901,19 +4935,23 @@
     const killed = Boolean(state.status?.automation?.kill_switch);
     const armedState = $('copyArmedState');
     const activeArm = state.activeCopySymbol ? copyArm(state.activeCopySymbol) : null;
-    if (armedState && activeArm) {
-      const preview = Boolean(activeArm.preview);
+    if (armedState) {
+      const preview = Boolean(activeArm?.preview);
+      const armed = Boolean(activeArm?.enabled);
+      armedState.classList.toggle('is-disabled', !armed);
       armedState.classList.toggle('is-preview', preview);
-      armedState.classList.toggle('is-paused', !preview && !enabled);
-      armedState.querySelector('strong').textContent = preview
-        ? 'Ожидается подтверждение движка'
-        : killed ? 'Копирование аварийно остановлено'
-          : enabled ? 'Копирование включено' : 'Монета выбрана · мастер выключен';
-      armedState.querySelector('span').textContent = preview
-        ? 'Сервер не подтвердил постановку на контроль'
-        : killed ? 'Сначала устраните причину и перезапустите терминал'
-          : enabled ? 'Текущая сделка пропущена · ждём следующий сигнал'
-            : 'Новые заявки не создаются до запуска копирования';
+      armedState.classList.toggle('is-paused', armed && !preview && !enabled);
+      armedState.querySelector('strong').textContent = !armed
+        ? 'Копирование новых сигналов выключено'
+        : preview ? 'Ожидается подтверждение движка'
+          : killed ? 'Копирование аварийно остановлено'
+            : enabled ? 'Копирование включено' : 'Монета выбрана · мастер выключен';
+      armedState.querySelector('span').textContent = !armed
+        ? 'Текущий сигнал доступен только для просмотра'
+        : preview ? 'Сервер не подтвердил постановку на контроль'
+          : killed ? 'Сначала устраните причину и перезапустите терминал'
+            : enabled ? 'Текущая сделка пропущена · ждём следующий сигнал'
+              : 'Новые заявки не создаются до запуска копирования';
     }
     const armedCount = [...state.copyArms.values()].filter((arm) => arm?.enabled).length;
     if (killed) {
@@ -4928,33 +4966,479 @@
     }
   }
 
-  function renderCopyCoinSelector() {
-    const list = $('copyCoinSelector');
-    if (!list) return;
+  function copyDashboardRecordsBySymbol() {
+    const records = new Map();
+    for (const item of state.copySignalCards) {
+      const nested = firstDefined(item, ['signal', 'latest_signal', 'latestSignal'], null);
+      const symbol = signalCardMath.signalSymbol(nested || item);
+      if (!symbol) continue;
+      const current = records.get(symbol);
+      const candidateTime = signalCardMath.receivedAt(nested || item) || 0;
+      const currentNested = firstDefined(current, ['signal', 'latest_signal', 'latestSignal'], null);
+      const currentTime = signalCardMath.receivedAt(currentNested || current) || 0;
+      if (!current || candidateTime > currentTime) records.set(symbol, item);
+    }
+    return records;
+  }
+
+  function normalizedCopyCardSignal(record, fallback) {
+    const nested = firstDefined(record, ['signal', 'latest_signal', 'latestSignal'], null);
+    const recordSignal = nested && typeof nested === 'object'
+      ? nested
+      : record && typeof record === 'object' && signalCardMath.signalId(record)
+        ? record
+        : null;
+    const source = signalCardMath.newestSignal(recordSignal, fallback);
+    const fallbackIsNewer = Boolean(
+      source
+      && fallback
+      && source === fallback
+      && signalCardMath.signalId(fallback) !== signalCardMath.signalId(recordSignal)
+    );
+    if (!source) return null;
+    if (fallbackIsNewer) return source;
+    const expiresAt = firstDefined(record, [
+      'expires_at', 'expiresAt', 'terminal_expires_at', 'terminalExpiresAt'
+    ], firstDefined(source, ['expires_at', 'expiresAt'], null));
+    const terminalStatus = firstDefined(record, ['terminal_status', 'terminalStatus'], null);
+    const providerState = firstDefined(record, ['provider_state', 'providerState'], null);
+    return {
+      ...source,
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
+      ...(terminalStatus ? { terminal_status: terminalStatus } : {}),
+      ...(providerState ? { provider_state: providerState } : {})
+    };
+  }
+
+  function copyCardExecution(record, signal) {
+    const execution = firstDefined(record, ['execution', 'trade'], null);
+    const directPosition = firstDefined(record, ['position', 'open_position'], null)
+      || firstDefined(execution, ['position'], null);
+    const directOrder = firstDefined(record, ['order', 'entry_order'], null)
+      || firstDefined(execution, ['order'], null);
+    const correlated = signalCardMath.executionForSignal(signal, state.positions, state.orders);
+    return {
+      position: directPosition && typeof directPosition === 'object' ? directPosition : correlated.position,
+      order: directOrder && typeof directOrder === 'object' ? directOrder : correlated.order
+    };
+  }
+
+  function copyTerminalPresentation(signal, execution) {
+    const status = signalCardMath.terminalStatus(signal);
+    const closureReason = String(firstDefined(signal, ['closure_reason', 'close_reason'], '') || '').toLowerCase();
+    if (status === 'closed') {
+      const closures = {
+        take_profit: ['Закрыт по Take Profit', 'is-good'],
+        stop_loss: ['Закрыт по Stop Loss', 'is-bad'],
+        provider_executed: ['Закрыт по CryptET', 'is-good'],
+        provider_cancelled: ['Отменён CryptET', 'is-warning'],
+        signal_timeout: ['Закрыт по таймеру', ''],
+        signal_deadline: ['Закрыт по таймеру', ''],
+        operator: ['Закрыт пользователем', '']
+      };
+      if (closures[closureReason]) return closures[closureReason];
+    }
+    const known = {
+      received: ['Получен', ''],
+      observed: ['Только наблюдение', ''],
+      skipped_current: ['Текущий пропущен', ''],
+      missed_automation_off: ['Мастер был выключен', 'is-warning'],
+      submitting: ['Отправляем заявку', 'is-warning'],
+      submitted: [execution.position ? 'Позиция открыта' : execution.order ? 'Заявка ожидает' : 'Заявка отправлена', 'is-good'],
+      uncertain: ['Требует сверки', 'is-warning'],
+      rejected: ['Отклонён', 'is-bad'],
+      provider_executed: ['Закрыт по CryptET', 'is-good'],
+      provider_cancelled: ['Отменён CryptET', 'is-warning'],
+      expired: ['Время истекло', ''],
+      terminated: ['Остановлен Kill switch', 'is-warning'],
+      user_closed: ['Закрыт пользователем', ''],
+      take_profit: ['Закрыт по Take Profit', 'is-good'],
+      stop_loss: ['Закрыт по Stop Loss', 'is-bad'],
+      closed: ['Закрыт', '']
+    };
+    return known[status] || [translatedStatus(status), ''];
+  }
+
+  function copyProviderPresentation(signal) {
+    const status = signalCardMath.providerStatus(signal);
+    const known = {
+      active: ['Активен', 'is-good'],
+      executed: ['Исполнен', 'is-good'],
+      cancelled: ['Отменён', 'is-warning'],
+      delayed: ['Задержан', 'is-warning'],
+      unknown: ['Ожидаем проверку', '']
+    };
+    return known[status] || [translatedStatus(status), ''];
+  }
+
+  function copySignalDistance(entry, level, sideLabel) {
+    const start = nullableNumber(entry);
+    const target = nullableNumber(level);
+    if (start === null || target === null || start <= 0) return '';
+    const direction = sideLabel === 'SHORT' ? -1 : 1;
+    const percent = ((target - start) / start) * direction * 100;
+    return `${percent > 0 ? '+' : ''}${percent.toFixed(2)}%`;
+  }
+
+  function copyCardValue(record, signal, execution, fields, fallback = null) {
+    const executionPayload = firstDefined(record, ['execution', 'trade'], null);
+    for (const source of [execution.position, execution.order, executionPayload, record, signal]) {
+      const value = firstDefined(source, fields, null);
+      if (value !== null && value !== undefined && value !== '') return value;
+    }
+    return fallback;
+  }
+
+  function copyCardPositionRows(record, signal, execution) {
+    const leverage = nullableNumber(copyCardValue(record, signal, execution, ['leverage'], null));
+    const notional = nullableNumber(copyCardValue(record, signal, execution, [
+      'reserved_notional', 'notional_usdt', 'notional', 'position_value', 'positionValue', 'order_usdt'
+    ], null));
+    const margin = nullableNumber(copyCardValue(record, signal, execution, [
+      'margin_usdt', 'margin', 'initial_margin', 'position_margin'
+    ], null)) ?? (notional !== null && leverage ? notional / leverage : null);
+    const quantity = nullableNumber(copyCardValue(record, signal, execution, [
+      'quantity', 'qty', 'size', 'positionAmt', 'amount'
+    ], null));
+    const fillPrice = copyCardValue(record, signal, execution, [
+      'filled_price', 'avg_price', 'avgPrice', 'averagePrice', 'entry_price'
+    ], null);
+    const markPrice = copyCardValue(record, signal, execution, [
+      'mark_price', 'markPrice', 'current_price', 'currentPrice'
+    ], null);
+    const pnl = nullableNumber(copyCardValue(record, signal, execution, [
+      'unrealized_pnl', 'unrealizedPnl', 'unrealizedProfit', 'realized_pnl', 'pnl'
+    ], null));
+    const marginMode = copyCardValue(record, signal, execution, [
+      'margin_mode', 'marginMode', 'marginType'
+    ], null);
+    const mode = String(copyCardValue(record, signal, execution, ['execution_mode', 'mode'], state.config.mode) || state.config.mode);
+    const livePnl = mode !== 'paper';
+    const orderStatus = firstDefined(execution.order, ['status', 'state'], execution.position ? 'filled' : null);
+    return [
+      ['Режим', modeLabel(mode)],
+      ['Ордер', orderStatus ? translatedStatus(orderStatus) : '—'],
+      ['Маржа', margin === null ? '—' : formatMoney(margin)],
+      ['Номинал', notional === null ? '—' : formatMoney(notional)],
+      ['Плечо', leverage === null ? '—' : `${formatNumber(leverage)}×`],
+      ['Режим маржи', marginMode ? marginModeLabel(marginMode) : '—'],
+      ['Количество', quantity === null ? '—' : formatNumber(quantity)],
+      ['Цена входа', formatOptionalNumber(fillPrice)],
+      [
+        livePnl ? 'Mark / gross PnL*' : 'Mark / net PnL',
+        `${formatOptionalNumber(markPrice)} / ${pnl === null ? '—' : formatMoney(pnl, true)}`
+      ]
+    ];
+  }
+
+  function copyCardCloseMeta(record, signal) {
+    const reason = String(firstDefined(record, [
+      'closure_reason', 'close_reason', 'closeReason', 'terminal_close_reason'
+    ], firstDefined(signal, ['closure_reason', 'close_reason', 'closeReason'], '')) || '');
+    const closedAt = firstDefined(record, ['closed_at', 'closedAt'], firstDefined(signal, ['closed_at', 'closedAt'], null));
+    const error = firstDefined(record, ['error'], firstDefined(signal, ['error'], null));
+    const mode = String(firstDefined(record, ['execution_mode', 'mode'], firstDefined(signal, ['execution_mode', 'mode'], state.config.mode)) || state.config.mode);
+    const pnlNote = mode === 'paper'
+      ? ''
+      : ' · *gross без комиссий и funding';
+    if (error) return `Сверка: ${redact(String(error))}${pnlNote}`;
+    if (reason || closedAt) {
+      const reasonLabels = {
+        take_profit: 'Take Profit',
+        stop_loss: 'Stop Loss',
+        provider_executed: 'CryptET: исполнен',
+        provider_cancelled: 'CryptET: отменён',
+        expired: 'истёк таймер',
+        user_closed: 'принудительно пользователем',
+        signal_deadline: 'истёк таймер',
+        signal_timeout: 'истёк таймер',
+        operator: 'принудительно пользователем'
+      };
+      const label = reasonLabels[reason.toLowerCase()] || reason || 'завершено';
+      return `Завершение: ${label}${closedAt ? ` · ${formatDateTime(closedAt, true)}` : ''}${pnlNote}`;
+    }
+    if (signalCardMath.isTerminalClosed(signal)) return `Связанные ресурсы закрыты или отменены.${pnlNote}`;
+    return `Отключение монеты остановит только будущие входы — текущая позиция продолжит сопровождение.${pnlNote}`;
+  }
+
+  function copySignalCardMarkup(meta, signal, record, index) {
+    const arm = copyArm(meta.symbol) || firstDefined(record, ['arm', 'copy_arm'], null);
+    const enabled = Boolean(firstDefined(arm, ['enabled', 'armed'], isCopyEnabled(meta.symbol)));
+    const preview = Boolean(firstDefined(arm, ['preview'], false));
     const automationEnabled = copyAutomationEnabled();
-    list.innerHTML = terminalSymbols().map((item) => {
-      const arm = copyArm(item.symbol);
-      const enabled = Boolean(arm?.enabled);
-      const paused = enabled && !automationEnabled && !arm?.preview;
-      return `<button class="copy-coin-button${enabled ? ' is-enabled' : ''}${paused ? ' is-paused' : ''}" type="button" aria-pressed="${enabled}" data-copy-symbol="${escapeHtml(item.symbol)}" title="${enabled ? 'Отключить копирование' : 'Включить со следующего сигнала'}">
-        ${coinAvatarMarkup(item)}<strong>${escapeHtml(item.coin)}</strong><small>${enabled ? (arm.preview ? 'предпросмотр' : paused ? 'мастер выкл' : 'ждём сигнал') : 'выключено'}</small>
-      </button>`;
+    const paused = enabled && !automationEnabled && !preview;
+    const armPending = state.pendingCopyArmSymbols.has(meta.symbol);
+    const selected = state.activeCopySymbol === meta.symbol;
+    const sourceId = signal ? signalCardMath.signalId(signal) : '';
+    const cardKey = sourceId || `waiting:${meta.symbol}`;
+    const flipped = sourceId && state.flippedCopySignals.has(sourceId);
+    const switchLabel = enabled
+      ? `Отключить копирование новых сигналов ${meta.coin}`
+      : `Включить копирование ${meta.coin} со следующего сигнала`;
+    const switchClass = `copy-signal-switch${enabled ? ' is-enabled' : ''}${paused ? ' is-paused' : ''}`;
+    const cardClasses = [
+      'copy-signal-card',
+      selected ? 'is-selected' : '',
+      flipped ? 'is-flipped' : ''
+    ].filter(Boolean);
+
+    if (!signal) {
+      return `<article class="${cardClasses.join(' ')}" role="listitem" data-copy-card-key="${escapeHtml(cardKey)}" data-copy-card-symbol="${escapeHtml(meta.symbol)}">
+        <button class="${switchClass}" type="button" role="switch" aria-checked="${enabled}" aria-label="${escapeHtml(switchLabel)}" title="${escapeHtml(switchLabel)}" data-copy-switch="${escapeHtml(meta.symbol)}"${armPending ? ' disabled aria-busy="true"' : ''}></button>
+        <div class="copy-signal-card-inner">
+          <section class="copy-signal-card-face copy-signal-card-front">
+            <button class="copy-signal-card-flip" type="button" aria-label="Показать график ${escapeHtml(meta.coin)}" data-copy-card-select="${escapeHtml(meta.symbol)}"></button>
+            <div class="copy-signal-card-content">
+              <div class="copy-signal-header">${coinAvatarMarkup(meta)}<div class="copy-signal-name"><strong>${escapeHtml(meta.coin)} / USDT</strong><span>CryptET Premium</span></div></div>
+              <div class="copy-signal-placeholder"><span>◎</span><strong>Ожидаем сигнал</strong><p>${enabled ? 'Монета на контроле. Будет рассмотрен только следующий новый сигнал.' : 'Включите переключатель, чтобы поставить следующий сигнал на контроль.'}</p></div>
+              <div class="copy-signal-hint"><span>${paused ? 'Мастер копирования выключен' : enabled ? 'Контроль включён' : 'Копирование выключено'}</span><span>Нажмите для графика →</span></div>
+            </div>
+          </section>
+        </div>
+      </article>`;
+    }
+
+    const [sideLabel, sideClass] = signalSide(signal);
+    cardClasses.push(sideClass === 'buy' ? 'is-long' : sideClass === 'sell' ? 'is-short' : '');
+    const recordSignal = firstDefined(record, ['signal', 'latest_signal', 'latestSignal'], null);
+    const recordSourceId = signalCardMath.signalId(recordSignal || record);
+    const exactRecord = recordSourceId && recordSourceId === sourceId ? record : {};
+    const entry = firstDefined(signal, ['entry_price', 'entry', 'price']);
+    const takeProfit = firstDefined(signal, ['take_profit', 'takeProfit', 'tp', 'target_price']);
+    const stopLoss = firstDefined(signal, ['stop_loss', 'stopLoss', 'sl']);
+    const expiresAt = signalCardMath.expiresAt(signal);
+    const remaining = signalCardMath.remainingMs(signal);
+    const tone = signalCardMath.countdownTone(remaining);
+    const percent = remaining === null
+      ? 0
+      : Math.max(0, Math.min(100, remaining / signalCardMath.SIGNAL_LIFETIME_MS * 100));
+    if (tone === 'warning') cardClasses.push('is-timer-warning');
+    if (tone === 'danger' || tone === 'expired') cardClasses.push('is-timer-danger');
+    const execution = copyCardExecution(exactRecord, signal);
+    const [terminalLabel, terminalClass] = copyTerminalPresentation(signal, execution);
+    const [providerLabel, providerClass] = copyProviderPresentation(signal);
+    const rows = copyCardPositionRows(exactRecord, signal, execution);
+    const backendCanForceClose = firstDefined(exactRecord, ['can_force_close', 'canForceClose'], null);
+    const canForceClose = backendCanForceClose === null
+      ? signalCardMath.canForceClose(signal, execution)
+      : backendCanForceClose === true;
+    const forceLabel = execution.position
+      ? 'Принудительно закрыть позицию'
+      : execution.order ? 'Отменить заявку' : canForceClose ? 'Завершить связанную сделку' : 'Активной позиции нет';
+    const panelId = `copySignalCardPanel${index}`;
+    return `<article class="${cardClasses.filter(Boolean).join(' ')}" role="listitem" data-copy-card-key="${escapeHtml(cardKey)}" data-copy-card-symbol="${escapeHtml(meta.symbol)}" data-copy-source-id="${escapeHtml(sourceId)}">
+      <button class="${switchClass}" type="button" role="switch" aria-checked="${enabled}" aria-label="${escapeHtml(switchLabel)}" title="${escapeHtml(switchLabel)}" data-copy-switch="${escapeHtml(meta.symbol)}"${armPending ? ' disabled aria-busy="true"' : ''}></button>
+      <div class="copy-signal-card-inner" id="${panelId}">
+        <section class="copy-signal-card-face copy-signal-card-front" aria-hidden="${flipped}"${flipped ? ' inert' : ''}>
+          <button class="copy-signal-card-flip" type="button" aria-label="Показать параметры позиции ${escapeHtml(meta.coin)}" aria-expanded="${flipped}" aria-controls="${panelId}" data-copy-card-flip="${escapeHtml(sourceId)}" data-copy-card-symbol-select="${escapeHtml(meta.symbol)}"></button>
+          <div class="copy-signal-card-content">
+            <div class="copy-signal-header">${coinAvatarMarkup(meta)}<div class="copy-signal-name"><strong>${escapeHtml(meta.coin)} / USDT</strong><span>Получен ${escapeHtml(formatDateTime(firstDefined(signal, ['received_at', 'valid_from', 'created_at']), true))}</span></div></div>
+            <span class="copy-signal-side ${sideClass}">${escapeHtml(sideLabel === 'LONG' ? 'ЛОНГ' : sideLabel === 'SHORT' ? 'ШОРТ' : sideLabel)}</span>
+            <div class="copy-signal-countdown-row">
+              <div><span class="copy-signal-countdown-label">Сигнал активен ещё</span><time class="copy-signal-countdown is-${tone}" data-copy-countdown="${expiresAt === null ? '' : expiresAt}">${escapeHtml(signalCardMath.formatCountdown(remaining))}</time></div>
+              <span class="copy-signal-received">4 часа<br>с момента получения</span>
+            </div>
+            <div class="copy-signal-timer-track" aria-hidden="true"><span data-copy-countdown-progress="${expiresAt === null ? '' : expiresAt}" style="width:${percent.toFixed(3)}%"></span></div>
+            <div class="copy-signal-levels">
+              <div class="copy-signal-level is-entry"><span>Цена входа</span><strong>${escapeHtml(formatNumber(entry))}</strong><small>USDT · лимитная заявка</small></div>
+              <div class="copy-signal-level is-sl"><span>Stop Loss</span><strong>${escapeHtml(formatNumber(stopLoss))}</strong><small>${escapeHtml(copySignalDistance(entry, stopLoss, sideLabel))}</small></div>
+              <div class="copy-signal-level is-tp"><span>Take Profit</span><strong>${escapeHtml(formatNumber(takeProfit))}</strong><small>${escapeHtml(copySignalDistance(entry, takeProfit, sideLabel))}</small></div>
+            </div>
+            <div class="copy-signal-hint"><span>${enabled ? (paused ? 'Монета выбрана · мастер выключен' : 'Следующий сигнал на контроле') : 'Копирование новых сигналов выключено'}</span><span>Параметры позиции →</span></div>
+          </div>
+        </section>
+        <section class="copy-signal-card-face copy-signal-card-back" aria-hidden="${!flipped}"${!flipped ? ' inert' : ''}>
+          <button class="copy-signal-card-flip" type="button" aria-label="Показать параметры сигнала ${escapeHtml(meta.coin)}" aria-expanded="${flipped}" aria-controls="${panelId}" data-copy-card-flip="${escapeHtml(sourceId)}" data-copy-card-symbol-select="${escapeHtml(meta.symbol)}"></button>
+          <div class="copy-signal-card-content">
+            <div class="copy-signal-header">${coinAvatarMarkup(meta)}<div class="copy-signal-name"><strong>${escapeHtml(meta.coin)} / USDT</strong><span>Исполнение сигнала</span></div></div>
+            <div class="copy-signal-statuses">
+              <div class="copy-signal-status-box"><span>CryptET</span><strong class="${providerClass}" title="${escapeHtml(providerLabel)}">${escapeHtml(providerLabel)}</strong></div>
+              <div class="copy-signal-status-box"><span>Терминал</span><strong class="${terminalClass}" title="${escapeHtml(terminalLabel)}">${escapeHtml(terminalLabel)}</strong></div>
+            </div>
+            <dl class="copy-signal-position-grid">${rows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd title="${escapeHtml(value)}">${escapeHtml(value)}</dd></div>`).join('')}</dl>
+            <p class="copy-signal-close-meta">${escapeHtml(copyCardCloseMeta(exactRecord, signal))}</p>
+            <button class="copy-signal-force-close" type="button" data-copy-force-close="${escapeHtml(sourceId)}" data-copy-symbol="${escapeHtml(meta.symbol)}"${canForceClose ? '' : ' disabled'}>${escapeHtml(forceLabel)}</button>
+          </div>
+        </section>
+      </div>
+    </article>`;
+  }
+
+  function renderCopySignalCards() {
+    const grid = $('copySignalGrid');
+    if (!grid) return;
+    const stableDashboard = state.copySignalCards.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const {
+        remaining_seconds: _remainingSeconds,
+        remainingSeconds: _remainingSecondsCamel,
+        ...stable
+      } = item;
+      return stable;
+    });
+    const renderSignature = JSON.stringify({
+      dashboard: stableDashboard,
+      signals: state.signals,
+      positions: state.positions,
+      orders: state.orders,
+      arms: [...state.copyArms.entries()],
+      config: {
+        mode: state.config?.mode,
+        pairs: state.config?.pairs
+      },
+      active: state.activeCopySymbol,
+      flipped: [...state.flippedCopySignals].sort(),
+      automation: state.status?.automation || null
+    });
+    if (state.copySignalRenderSignature === renderSignature) {
+      updateCopyCountdowns();
+      renderCopyBrowserTabs();
+      return;
+    }
+    state.copySignalRenderSignature = renderSignature;
+    const focused = document.activeElement?.closest?.(
+      '[data-copy-card-flip], [data-copy-card-select], [data-copy-switch], [data-copy-force-close]'
+    ) || null;
+    const focusIdentity = focused
+      ? {
+          kind: focused.hasAttribute('data-copy-card-flip') ? 'copyCardFlip'
+            : focused.hasAttribute('data-copy-card-select') ? 'copyCardSelect'
+              : focused.hasAttribute('data-copy-switch') ? 'copySwitch' : 'copyForceClose',
+          value: focused.dataset.copyCardFlip
+            || focused.dataset.copyCardSelect
+            || focused.dataset.copySwitch
+            || focused.dataset.copyForceClose,
+          symbol: focused.closest('[data-copy-card-symbol]')?.dataset.copyCardSymbol || ''
+        }
+      : null;
+    const records = copyDashboardRecordsBySymbol();
+    const latest = signalCardMath.latestSignalsBySymbol(state.signals);
+    const symbols = terminalSymbols();
+    const signalCount = symbols.reduce((count, meta) => {
+      const record = records.get(meta.symbol) || null;
+      return count + (normalizedCopyCardSignal(record, latest.get(meta.symbol)) ? 1 : 0);
+    }, 0);
+    const armedCount = [...state.copyArms.values()].filter((arm) => arm?.enabled).length;
+    setText('copySignalCount', `${signalCount} ${signalCount === 1 ? 'сигнал' : signalCount >= 2 && signalCount <= 4 ? 'сигнала' : 'сигналов'}`);
+    setText('copyArmedSummary', `${armedCount} ${armedCount === 1 ? 'монета' : armedCount >= 2 && armedCount <= 4 ? 'монеты' : 'монет'} на контроле`);
+    setText('armedCoinsCount', String(armedCount));
+    grid.innerHTML = symbols.map((meta, index) => {
+      const record = records.get(meta.symbol) || {};
+      const signal = normalizedCopyCardSignal(record, latest.get(meta.symbol));
+      return copySignalCardMarkup(meta, signal, record, index);
     }).join('');
+    grid.setAttribute('aria-busy', 'false');
+    if (focusIdentity) {
+      const candidates = [...grid.querySelectorAll(`[data-${focusIdentity.kind.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}]`)];
+      const replacement = candidates.find((node) => (
+        node.dataset[focusIdentity.kind] === focusIdentity.value && !node.closest('[inert]')
+      ));
+      const kindSelector = {
+        copyCardFlip: '[data-copy-card-flip]',
+        copyCardSelect: '[data-copy-card-select]',
+        copySwitch: '[data-copy-switch]',
+        copyForceClose: '[data-copy-force-close]'
+      }[focusIdentity.kind];
+      const symbolCard = [...grid.querySelectorAll('[data-copy-card-symbol]')].find(
+        (node) => node.dataset.copyCardSymbol === focusIdentity.symbol
+      );
+      const symbolReplacement = kindSelector
+        ? [...(symbolCard?.querySelectorAll(kindSelector) || [])].find((node) => !node.closest('[inert]'))
+        : null;
+      (replacement || symbolReplacement)?.focus({ preventScroll: true });
+    }
+    updateCopyCountdowns();
+    renderCopyBrowserTabs();
+  }
+
+  function renderCopyCoinSelector() {
+    renderCopySignalCards();
   }
 
   function renderCopyBrowserTabs() {
-    const tabs = $('copyBrowserTabs');
-    const enabled = terminalSymbols().filter((item) => isCopyEnabled(item.symbol));
-    const automationEnabled = copyAutomationEnabled();
-    setText('armedCoinsCount', String(enabled.length));
-    if (!enabled.some((item) => item.symbol === state.activeCopySymbol)) state.activeCopySymbol = enabled[0]?.symbol || null;
-    tabs.innerHTML = enabled.map((item) => {
-      const preview = Boolean(copyArm(item.symbol)?.preview);
-      const paused = !automationEnabled && !preview;
-      return `<button class="copy-browser-tab${item.symbol === state.activeCopySymbol ? ' is-active' : ''}${paused ? ' is-paused' : ''}" type="button" role="tab" aria-selected="${item.symbol === state.activeCopySymbol}" data-copy-tab="${escapeHtml(item.symbol)}"><i></i><span>${escapeHtml(item.coin)}/USDT</span><em>${preview ? 'PREVIEW' : paused ? 'PAUSED' : 'ARMED'}</em></button>`;
-    }).join('');
-    $('copyEmptyState').hidden = enabled.length > 0;
-    $('copyDetail').hidden = enabled.length === 0;
+    const hasSelection = Boolean(state.activeCopySymbol);
+    $('copyEmptyState').hidden = hasSelection;
+    $('copyDetail').hidden = !hasSelection;
+    const heading = document.querySelector('.copy-browser-heading > span');
+    if (heading) heading.textContent = hasSelection
+      ? `${terminalSymbolMeta(state.activeCopySymbol).coin} / USDT`
+      : 'Выберите карточку сигнала';
+  }
+
+  function updateCopyCountdowns() {
+    const now = Date.now();
+    document.querySelectorAll('[data-copy-countdown]').forEach((node) => {
+      const expiry = Number(node.dataset.copyCountdown);
+      const remaining = Number.isFinite(expiry) && expiry > 0 ? Math.max(0, expiry - now) : null;
+      const tone = signalCardMath.countdownTone(remaining);
+      node.textContent = signalCardMath.formatCountdown(remaining);
+      node.classList.remove('is-normal', 'is-warning', 'is-danger', 'is-expired', 'is-unknown');
+      node.classList.add(`is-${tone}`);
+      const card = node.closest('.copy-signal-card');
+      card?.classList.toggle('is-timer-warning', tone === 'warning');
+      card?.classList.toggle('is-timer-danger', tone === 'danger' || tone === 'expired');
+    });
+    document.querySelectorAll('[data-copy-countdown-progress]').forEach((node) => {
+      const expiry = Number(node.dataset.copyCountdownProgress);
+      const remaining = Number.isFinite(expiry) && expiry > 0 ? Math.max(0, expiry - now) : null;
+      const percent = remaining === null
+        ? 0
+        : Math.max(0, Math.min(100, remaining / signalCardMath.SIGNAL_LIFETIME_MS * 100));
+      node.style.width = `${percent.toFixed(3)}%`;
+    });
+  }
+
+  function startCopyCountdowns() {
+    window.clearInterval(state.copyCountdownTimer);
+    updateCopyCountdowns();
+    state.copyCountdownTimer = window.setInterval(updateCopyCountdowns, 1_000);
+  }
+
+  function openCopyForceClose(button) {
+    if (!button || button.disabled) return;
+    const sourceId = String(button.dataset.copyForceClose || '');
+    const symbol = normalizeSymbol(button.dataset.copySymbol || '');
+    if (!sourceId || !symbol) return;
+    state.pendingCopyForceClose = { source_id: sourceId, symbol };
+    const meta = terminalSymbolMeta(symbol);
+    setText('copyForceCloseTitle', `Закрыть сделку ${meta.coin} принудительно?`);
+    setText('copyForceCloseText', 'Терминал отменит только связанную лимитную заявку или закроет только позицию этого сигнала. Копирование следующих сигналов останется включённым.');
+    $('copyForceCloseConfirmation').value = '';
+    $('copyForceCloseLivePanel').hidden = state.config.mode !== 'live';
+    openDialog($('copyForceCloseDialog'));
+  }
+
+  async function submitCopyForceClose(event) {
+    event.preventDefault();
+    const pending = state.pendingCopyForceClose;
+    if (!pending) {
+      closeDialogById('copyForceCloseDialog');
+      return;
+    }
+    if (state.config.mode === 'live' && !liveConfirmed('copyForceCloseConfirmation')) {
+      showToast('error', 'Нужно подтверждение', 'Для Live-закрытия введите LIVE без пробелов.');
+      $('copyForceCloseConfirmation').focus();
+      return;
+    }
+    const body = {
+      source_id: pending.source_id,
+      ...(state.config.mode === 'live' ? { confirmation: 'LIVE' } : {})
+    };
+    try {
+      await withBusy(
+        $('confirmCopyForceCloseButton'),
+        'Закрытие…',
+        () => api('/copy/signals/force-close', { method: 'POST', body })
+      );
+      closeDialogById('copyForceCloseDialog');
+      state.pendingCopyForceClose = null;
+      showToast('success', 'Команда отправлена', `${terminalSymbolMeta(pending.symbol).coin}: связанная заявка или позиция обработана.`);
+      await Promise.allSettled([
+        loadCopySignalCards(), loadSignals(), loadPositions(), loadOrders(), loadBalances(), loadAccountSummary()
+      ]);
+    } catch (error) {
+      showToast('error', 'Сделка не закрыта', redact(error.message));
+    }
   }
 
   function signalSymbol(item) {
@@ -4996,7 +5480,7 @@
       const status = firstDefined(item, ['provider_state', 'status', 'state'], 'new');
       return `<article class="history-card">
         <div class="history-card-head"><span class="side-pill ${sideClass}">${escapeHtml(sideLabel)}</span><time>${escapeHtml(formatDateTime(firstDefined(item, ['received_at', 'created_at', 'timestamp', 'time'])))}</time></div>
-        <div class="history-levels"><span>Вход <b>${escapeHtml(formatNumber(entry))}</b></span><span>Выход <b>${escapeHtml(formatNumber(exit))}</b></span></div>
+        <div class="history-levels"><span>Вход <b>${escapeHtml(formatOptionalNumber(entry))}</b></span><span>Выход <b>${escapeHtml(formatOptionalNumber(exit))}</b></span></div>
         <div class="history-result"><span>${escapeHtml(translatedStatus(status))} · ${escapeHtml(meta.coin)}</span><strong class="${(pnl ?? points) !== null && (pnl ?? points) < 0 ? 'is-negative' : ''}">${pnl !== null ? `${pnl > 0 ? '+' : ''}${pnl.toFixed(2)}%` : points !== null ? `${points > 0 ? '+' : ''}${formatNumber(points)} п.` : '—'}</strong></div>
       </article>`;
     }).join('');
@@ -5017,33 +5501,42 @@
   }
 
   async function selectCopyTab(symbol) {
-    if (!isCopyEnabled(symbol)) return;
-    const changed = state.activeCopySymbol !== symbol;
+    const normalized = normalizeSymbol(symbol);
+    if (!normalized) return;
+    const changed = state.activeCopySymbol !== normalized;
     closeMarketSubscription();
     if (changed) state.copyViewport = { visibleCount: 100, offsetFromLatest: 0, followLive: true };
-    state.activeCopySymbol = symbol;
-    const meta = terminalSymbolMeta(symbol);
+    state.activeCopySymbol = normalized;
+    const meta = terminalSymbolMeta(normalized);
     setText('copyActiveTitle', `${meta.coin} / USDT`);
     renderCoinAvatar('copyActiveAvatar', meta);
-    setText('copyHistoryTitle', symbol);
-    const arm = copyArm(symbol);
+    setText('copyHistoryTitle', normalized);
+    const arm = copyArm(normalized);
     const armedAt = arm?.armed_after ? `с ${formatDateTime(arm.armed_after, true)}` : 'с момента включения';
-    setText('copyActiveMeta', `CryptET · следующий сигнал ${armedAt}`);
+    setText('copyActiveMeta', arm?.enabled
+      ? `CryptET · следующий сигнал ${armedAt}`
+      : 'CryptET · просмотр сигнала · копирование выключено');
     renderActiveCopySizing();
     renderCopyAutomationState();
-    renderCopyBrowserTabs();
-    renderCopyHistory(symbol);
+    renderCopySignalCards();
+    renderCopyHistory(normalized);
     try {
       await loadCopyCandles();
     } finally {
-      if (state.appScreen === 'copy' && state.activeCopySymbol === symbol) restartMarketSubscription();
+      if (state.appScreen === 'copy' && state.activeCopySymbol === normalized) restartMarketSubscription();
     }
-    loadCopyHistory(symbol).catch(() => {});
+    loadCopyHistory(normalized).catch(() => {});
   }
 
   function renderCopyWorkspace() {
-    renderCopyCoinSelector();
-    renderCopyBrowserTabs();
+    if (!state.activeCopySymbol) {
+      const records = copyDashboardRecordsBySymbol();
+      const latest = signalCardMath.latestSignalsBySymbol(state.signals);
+      state.activeCopySymbol = terminalSymbols().find((meta) => (
+        normalizedCopyCardSignal(records.get(meta.symbol) || {}, latest.get(meta.symbol))
+      ))?.symbol || null;
+    }
+    renderCopySignalCards();
     if (state.activeCopySymbol) selectCopyTab(state.activeCopySymbol);
     else renderCopyAutomationState();
   }
@@ -5068,19 +5561,23 @@
         showToast('warning', 'Только предпросмотр', 'Движок ещё не подтвердил постановку монеты на контроль. Реальная заявка не будет отправлена.');
       }
     }
-    if (enabled) state.activeCopySymbol = normalized;
-    else if (state.activeCopySymbol === normalized) state.activeCopySymbol = null;
+    if (enabled && !state.activeCopySymbol) state.activeCopySymbol = normalized;
     if (!options.deferRender) renderCopyWorkspace();
   }
 
   async function toggleCopyCoin(symbol, button) {
+    if (state.pendingCopyArmSymbols.has(symbol)) return;
     const enabled = !isCopyEnabled(symbol);
+    state.pendingCopyArmSymbols.add(symbol);
     if (button) button.disabled = true;
     try {
       await setCopyCoin(symbol, enabled);
       if (enabled && !copyArm(symbol)?.preview) showToast('success', `${terminalSymbolMeta(symbol).coin} поставлен на контроль`, 'Текущая сделка пропущена. Будет обработан только следующий новый сигнал.');
     } finally {
+      state.pendingCopyArmSymbols.delete(symbol);
       if (button?.isConnected) button.disabled = false;
+      state.copySignalRenderSignature = null;
+      renderCopySignalCards();
     }
   }
 
@@ -5088,16 +5585,21 @@
     const button = enabled ? $('selectAllCopyCoins') : $('disableAllCopyCoins');
     await withBusy(button, enabled ? 'Включение…' : 'Отключение…', async () => {
       const previousActive = state.activeCopySymbol;
+      const symbols = terminalSymbols();
+      symbols.forEach((item) => state.pendingCopyArmSymbols.add(item.symbol));
+      state.copySignalRenderSignature = null;
+      renderCopySignalCards();
       closeMarketSubscription();
-      const results = await Promise.allSettled(terminalSymbols().map((item) => setCopyCoin(item.symbol, enabled, {
+      const results = await Promise.allSettled(symbols.map((item) => setCopyCoin(item.symbol, enabled, {
         silent: true,
         deferRender: true
       })));
+      symbols.forEach((item) => state.pendingCopyArmSymbols.delete(item.symbol));
       const failures = results.filter((result) => result.status === 'rejected');
-      const enabledSymbols = terminalSymbols().filter((item) => isCopyEnabled(item.symbol));
+      const enabledSymbols = symbols.filter((item) => isCopyEnabled(item.symbol));
       state.activeCopySymbol = enabled
         ? (enabledSymbols.some((item) => item.symbol === previousActive) ? previousActive : enabledSymbols[0]?.symbol || null)
-        : null;
+        : previousActive;
       renderCopyWorkspace();
       if (failures.length) showToast('warning', 'Изменено частично', `Не удалось обновить ${failures.length} монет.`);
       else showToast(enabled ? 'success' : 'warning', enabled ? 'Монеты поставлены на контроль' : 'Копирование отключено', enabled ? 'Для каждой монеты ожидается следующий новый сигнал.' : 'Новые сигналы не будут скопированы.');
@@ -6038,22 +6540,47 @@
       });
     });
 
-    $('copyCoinSelector').addEventListener('click', (event) => {
-      const button = event.target.closest('[data-copy-symbol]');
-      if (button) toggleCopyCoin(button.dataset.copySymbol, button);
+    $('copySignalGrid').addEventListener('click', (event) => {
+      const copySwitch = event.target.closest('[data-copy-switch]');
+      if (copySwitch) {
+        event.stopPropagation();
+        toggleCopyCoin(copySwitch.dataset.copySwitch, copySwitch);
+        return;
+      }
+      const forceClose = event.target.closest('[data-copy-force-close]');
+      if (forceClose) {
+        event.stopPropagation();
+        openCopyForceClose(forceClose);
+        return;
+      }
+      const flipButton = event.target.closest('[data-copy-card-flip]');
+      if (flipButton) {
+        const sourceId = String(flipButton.dataset.copyCardFlip || '');
+        const symbol = normalizeSymbol(flipButton.dataset.copyCardSymbolSelect || '');
+        if (!sourceId || !symbol) return;
+        if (state.flippedCopySignals.has(sourceId)) state.flippedCopySignals.delete(sourceId);
+        else state.flippedCopySignals.add(sourceId);
+        state.activeCopySymbol = symbol;
+        renderCopySignalCards();
+        selectCopyTab(symbol).catch(() => {});
+        return;
+      }
+      const selectButton = event.target.closest('[data-copy-card-select]');
+      if (selectButton) {
+        const symbol = normalizeSymbol(selectButton.dataset.copyCardSelect || '');
+        if (!symbol) return;
+        state.activeCopySymbol = symbol;
+        renderCopySignalCards();
+        selectCopyTab(symbol).catch(() => {});
+      }
     });
-    $('copyBrowserTabs').addEventListener('click', (event) => {
-      const button = event.target.closest('[data-copy-tab]');
-      if (button) selectCopyTab(button.dataset.copyTab);
-    });
-    $('copyTabsPrev').addEventListener('click', () => $('copyBrowserTabs').scrollBy({ left: -260, behavior: 'smooth' }));
-    $('copyTabsNext').addEventListener('click', () => $('copyBrowserTabs').scrollBy({ left: 260, behavior: 'smooth' }));
     $('selectAllCopyCoins').addEventListener('click', () => setAllCopyCoins(true));
     $('disableAllCopyCoins').addEventListener('click', () => setAllCopyCoins(false));
     $('copyMasterButton').addEventListener('click', handleCopyMasterButton);
     $('saveCopySizingButton').addEventListener('click', () => saveCopySizing(false));
     $('applyCopySizingAllButton').addEventListener('click', () => saveCopySizing(true));
     $('copyKillSwitchButton').addEventListener('click', openKillSwitchDialog);
+    $('copyForceCloseForm').addEventListener('submit', submitCopyForceClose);
 
     if ('ResizeObserver' in window) {
       let chartResizeFrame = null;
@@ -6213,6 +6740,7 @@
         stopManualContextPolling();
       } else {
         refreshRealtime();
+        updateCopyCountdowns();
         restartMarketSubscription();
         if (state.appScreen === 'manual') startManualContextPolling();
       }
@@ -6220,6 +6748,7 @@
     window.addEventListener('beforeunload', () => {
       closeMarketSubscription();
       stopManualContextPolling();
+      window.clearInterval(state.copyCountdownTimer);
     });
   }
 
@@ -6236,6 +6765,7 @@
       if (!document.hidden) loadWatchlistQuotes().catch(() => {});
     }, WATCHLIST_POLL_MS);
     state.marketSubscriptionsReady = true;
+    startCopyCountdowns();
     restartMarketSubscription();
     if (state.appScreen === 'manual') startManualContextPolling();
   }

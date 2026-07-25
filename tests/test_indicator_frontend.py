@@ -199,8 +199,8 @@ class FrontendIndicatorTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
 
         self.assertLess(
-            html.index('/indicator_math.js?v=0.8.1'),
-            html.index('/app.js?v=0.8.1'),
+            html.index('/indicator_math.js?v=0.9.0-build15'),
+            html.index('/app.js?v=0.9.0-build15'),
         )
         self.assertIn("globalThis.CryptETIndicatorMath", app)
         self.assertIn(

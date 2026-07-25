@@ -10,9 +10,20 @@ import os
 import sqlite3
 import stat
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+
+SIGNAL_LIFETIME = timedelta(hours=4)
+TERMINAL_SIGNAL_STATUSES = frozenset(
+    {
+        "closed",
+        "expired",
+        "provider_executed",
+        "provider_cancelled",
+    }
+)
 
 
 def utc_now_iso() -> str:
@@ -125,6 +136,15 @@ class AuditStore:
     ) -> bool:
         """Insert a signal once; return ``False`` for a duplicate source id."""
 
+        received = datetime.now(UTC)
+        received_at = received.isoformat()
+        safe_payload = dict(payload)
+        # The desktop terminal owns this deadline.  CryptET's displayed "Till"
+        # value remains in ``close_at`` for audit purposes, but it cannot shorten
+        # or extend the four-hour lifecycle promised by the copying engine.
+        safe_payload["terminal_expires_at"] = (
+            received + SIGNAL_LIFETIME
+        ).isoformat()
         with self._lock, self._connection:
             cursor = self._connection.execute(
                 """
@@ -135,13 +155,31 @@ class AuditStore:
                 (
                     source_id,
                     pair,
-                    utc_now_iso(),
+                    received_at,
                     status,
-                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps(
+                        safe_payload, ensure_ascii=False, separators=(",", ":")
+                    ),
                     error,
                 ),
             )
             return cursor.rowcount == 1
+
+    def get_signal(self, source_id: str) -> dict[str, Any] | None:
+        """Return one exact signal, including its trusted four-hour deadline."""
+
+        identifier = str(source_id).strip()
+        if not identifier or len(identifier) > 4096:
+            return None
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT source_id, pair, received_at, status, payload_json, error
+                FROM signals WHERE source_id = ?
+                """,
+                (identifier,),
+            ).fetchone()
+        return None if row is None else self._signal_row(row)
 
     def update_signal_status(
         self, source_id: str, status: str, error: str | None = None
@@ -161,6 +199,10 @@ class AuditStore:
         client_order_id: str | None = None,
         exchange_order_id: str | None = None,
         position_id: str | None = None,
+        leverage: int | str | None = None,
+        margin_mode: str | None = None,
+        quantity: str | None = None,
+        entry_fill_price: str | None = None,
     ) -> None:
         """Persist credential-free identifiers needed for safe reconciliation."""
 
@@ -172,6 +214,10 @@ class AuditStore:
                 "client_order_id": client_order_id,
                 "exchange_order_id": exchange_order_id,
                 "position_id": position_id,
+                "leverage": leverage,
+                "margin_mode": margin_mode,
+                "quantity": quantity,
+                "entry_fill_price": entry_fill_price,
             }.items()
             if value is not None
         }
@@ -184,6 +230,11 @@ class AuditStore:
             if row is None:
                 return
             payload = json.loads(row["payload_json"])
+            if position_id is not None and not payload.get("position_id"):
+                # list_positions can lag behind an exact order/fill response.
+                # Remember when this immutable link was first discovered so a
+                # transiently invisible position is never treated as closed.
+                changes["position_linked_at"] = utc_now_iso()
             payload.update(changes)
             self._connection.execute(
                 "UPDATE signals SET payload_json = ? WHERE source_id = ?",
@@ -192,6 +243,84 @@ class AuditStore:
                     source_id,
                 ),
             )
+
+    def transition_signal_terminal(
+        self,
+        source_id: str,
+        *,
+        status: str,
+        closure_reason: str,
+        closed_at: str,
+        close_price: str | None = None,
+        realized_pnl: str | None = None,
+        error: str | None = None,
+        expected_statuses: tuple[str, ...] = (
+            "submitted",
+            "submitting",
+            "uncertain",
+        ),
+    ) -> bool:
+        """Atomically commit the first terminal reason for one signal.
+
+        Returning ``False`` is an idempotent no-op: either another terminal
+        factor won the race, or the signal is not in an execution state.  The
+        payload and status column are updated in one SQLite transaction.
+        """
+
+        clean_status = str(status).strip()
+        clean_reason = str(closure_reason).strip()
+        if clean_status not in TERMINAL_SIGNAL_STATUSES:
+            raise ValueError("invalid terminal signal status")
+        if clean_reason not in {
+            "take_profit",
+            "stop_loss",
+            "provider_executed",
+            "provider_cancelled",
+            "signal_timeout",
+            "operator",
+        }:
+            raise ValueError("invalid signal closure reason")
+        allowed = tuple(
+            str(item).strip()
+            for item in expected_statuses
+            if str(item).strip()
+        )
+        if not allowed:
+            raise ValueError("expected_statuses cannot be empty")
+
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT status, payload_json FROM signals WHERE source_id = ?",
+                (str(source_id),),
+            ).fetchone()
+            if row is None or str(row["status"]) not in allowed:
+                return False
+            payload = json.loads(row["payload_json"])
+            if payload.get("closure_reason"):
+                return False
+            payload.update(
+                {
+                    "closure_reason": clean_reason,
+                    "closed_at": str(closed_at),
+                    "close_price": close_price,
+                    "realized_pnl": realized_pnl,
+                }
+            )
+            cursor = self._connection.execute(
+                """
+                UPDATE signals
+                SET status = ?, error = ?, payload_json = ?
+                WHERE source_id = ? AND status = ?
+                """,
+                (
+                    clean_status,
+                    error,
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    str(source_id),
+                    str(row["status"]),
+                ),
+            )
+            return cursor.rowcount == 1
 
     def update_signal_provider_state(
         self,
@@ -518,6 +647,27 @@ class AuditStore:
     @staticmethod
     def _signal_row(row: sqlite3.Row) -> dict[str, Any]:
         payload = json.loads(row["payload_json"])
+        if not payload.get("terminal_expires_at"):
+            # Backward-compatible migration for existing installations.  The
+            # persisted received_at column makes this derivation stable across
+            # restarts without rewriting user history on read.
+            try:
+                received = datetime.fromisoformat(str(row["received_at"]))
+                if received.tzinfo is None:
+                    received = received.replace(tzinfo=UTC)
+                payload["terminal_expires_at"] = (
+                    received.astimezone(UTC) + SIGNAL_LIFETIME
+                ).isoformat()
+            except (TypeError, ValueError):
+                payload["terminal_expires_at"] = None
+        if not payload.get("closure_reason"):
+            legacy_reason = {
+                "provider_executed": "provider_executed",
+                "provider_cancelled": "provider_cancelled",
+                "expired": "signal_timeout",
+            }.get(str(row["status"]))
+            if legacy_reason is not None:
+                payload["closure_reason"] = legacy_reason
         payload.update(
             {
                 "source_id": row["source_id"],

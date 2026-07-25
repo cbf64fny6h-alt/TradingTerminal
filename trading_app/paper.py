@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Protocol
@@ -438,10 +438,19 @@ class PaperBroker:
 
     process_price = update_price
 
-    def cancel_order(self, order_id: str, *, at: datetime | None = None) -> Order:
+    def cancel_order(
+        self,
+        order_id: str,
+        *,
+        at: datetime | None = None,
+        reason: str = "operator",
+    ) -> Order:
         """Cancel a pending entry order."""
 
         moment = aware_utc(at or utc_now(), name="at")
+        clean_reason = str(reason).strip()
+        if not clean_reason:
+            raise PaperBrokerError("cancel reason cannot be empty")
         with self._lock:
             order = self._orders.get(str(order_id))
             if order is None:
@@ -451,10 +460,49 @@ class PaperBroker:
             order.status = OrderStatus.CANCELED
             order.updated_at = moment
             self._events.append(
-                PaperEvent(moment, "order_canceled", order.pair, "operator", order_id=order.id)
+                PaperEvent(
+                    moment,
+                    "order_canceled",
+                    order.pair,
+                    clean_reason,
+                    order_id=order.id,
+                )
             )
             self._persist_locked()
             return copy.deepcopy(order)
+
+    def rebind_signal_deadline(
+        self, source_id: str, close_at: datetime
+    ) -> bool:
+        """Replace a restored provider deadline with the terminal-owned one."""
+
+        identifier = str(source_id).strip()
+        if not identifier:
+            raise PaperBrokerError("source_id cannot be empty")
+        deadline = aware_utc(close_at, name="close_at")
+        changed = False
+        with self._lock:
+            for order_id, signal in tuple(self._signals_by_order.items()):
+                if signal.source_id != identifier or signal.close_at == deadline:
+                    continue
+                if deadline <= signal.valid_from:
+                    raise PaperBrokerError(
+                        "terminal deadline must be later than signal valid_from"
+                    )
+                self._signals_by_order[order_id] = replace(
+                    signal, close_at=deadline
+                )
+                changed = True
+            for position in self._positions.values():
+                if (
+                    position.source_id == identifier
+                    and position.close_at != deadline
+                ):
+                    position.close_at = deadline
+                    changed = True
+            if changed:
+                self._persist_locked()
+        return changed
 
     def close_position(
         self,
