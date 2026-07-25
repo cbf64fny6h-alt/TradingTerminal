@@ -1,11 +1,54 @@
+import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from trading_app.storage import AuditStore
 
 
 class AuditStoreTests(unittest.TestCase):
+    def test_upgrade_tightens_existing_directory_before_sqlite_opens(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data_directory = Path(directory) / "existing-data"
+            data_directory.mkdir()
+            data_directory.chmod(0o755)
+            audit_path = data_directory / "audit.sqlite3"
+            audit_path.touch()
+            audit_path.chmod(0o644)
+            permissions_at_connect = []
+
+            original_connect = __import__("sqlite3").connect
+
+            def observing_connect(*args, **kwargs):
+                permissions_at_connect.append(
+                    (
+                        stat.S_IMODE(data_directory.stat().st_mode),
+                        stat.S_IMODE(audit_path.stat().st_mode),
+                    )
+                )
+                return original_connect(*args, **kwargs)
+
+            with patch(
+                "trading_app.storage.sqlite3.connect",
+                side_effect=observing_connect,
+            ):
+                store = AuditStore(audit_path)
+
+            self.assertEqual(permissions_at_connect, [(0o700, 0o600)])
+            self.assertEqual(
+                stat.S_IMODE(data_directory.stat().st_mode),
+                stat.S_IRWXU,
+            )
+            for suffix in ("", "-wal", "-shm"):
+                candidate = audit_path.with_name(audit_path.name + suffix)
+                self.assertTrue(candidate.exists())
+                self.assertEqual(
+                    stat.S_IMODE(candidate.stat().st_mode),
+                    stat.S_IRUSR | stat.S_IWUSR,
+                )
+            store.close()
+
     def test_signal_is_idempotent_and_events_are_returned_newest_first(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = AuditStore(Path(directory) / "audit.sqlite3")

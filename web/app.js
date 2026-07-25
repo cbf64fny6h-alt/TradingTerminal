@@ -100,6 +100,12 @@
     savedManualLeverage: null,
     activeIndicators: new Set(),
     chartPointerIndex: null,
+    manualCandleInspectorIndex: null,
+    manualCandleInspectorPointerInside: false,
+    manualCandleInspectorSelectTimer: null,
+    manualCandleInspectorCloseTimer: null,
+    manualCandleInspectorPendingIndex: null,
+    manualLayout: { columnPercent: 64, rowPercent: 66 },
     manualViewport: { visibleCount: 100, offsetFromLatest: 0, followLive: true },
     copyViewport: { visibleCount: 100, offsetFromLatest: 0, followLive: true },
     chartDrag: null,
@@ -2734,7 +2740,16 @@
       const high = Math.max(open, close) * (1 + random() * volatility * .48);
       const low = Math.min(open, close) * (1 - random() * volatility * .48);
       const volume = (70 + random() * 260) * Math.max(1, 50_000 / Math.max(meta.base, 1));
-      candles.push({ time: end - index * interval, open, high, low, close, volume });
+      const time = end - index * interval;
+      candles.push({
+        time,
+        closeTime: time + interval - 1,
+        open,
+        high,
+        low,
+        close,
+        volume
+      });
       last = close;
     }
     return candles;
@@ -2742,16 +2757,24 @@
 
   function normalizeCandle(item) {
     if (Array.isArray(item)) {
-      const [time, open, high, low, close, volume] = item;
+      const [time, open, high, low, close, volume, closeTime] = item;
       return {
         time: Number(time) < 1e12 ? Number(time) * 1000 : Number(time),
+        closeTime: closeTime === undefined
+          ? null
+          : (Number(closeTime) < 1e12 ? Number(closeTime) * 1000 : Number(closeTime)),
         open: Number(open), high: Number(high), low: Number(low), close: Number(close), volume: Number(volume || 0)
       };
     }
     if (!item || typeof item !== 'object') return null;
     const time = firstDefined(item, ['time', 'timestamp', 'open_time', 'openTime', 'created_at']);
+    const closeTime = firstDefined(item, ['close_time', 'closeTime', 'close_at', 'closeAt'], null);
+    const normalizedCloseTime = closeTime === null
+      ? null
+      : (parseDate(closeTime)?.getTime() || Number(closeTime));
     return {
       time: parseDate(time)?.getTime() || Number(time),
+      closeTime: Number.isFinite(normalizedCloseTime) ? normalizedCloseTime : null,
       open: Number(firstDefined(item, ['open', 'o'])),
       high: Number(firstDefined(item, ['high', 'h'])),
       low: Number(firstDefined(item, ['low', 'l'])),
@@ -2853,6 +2876,31 @@
     throw new Error('Модуль расчёта индикаторов не загружен');
   }
   const { calculateFullIndicatorSeries } = indicatorMath;
+  const workspaceLayoutMath = globalThis.CryptETWorkspaceLayout;
+  if (!workspaceLayoutMath) {
+    throw new Error('Модуль компоновки торгового пространства не загружен');
+  }
+  const {
+    DEFAULT_LAYOUT: DEFAULT_MANUAL_LAYOUT,
+    effectiveManualLayout,
+    layoutLimits,
+    normalizeManualLayout,
+    persistedManualLayout,
+    ratiosFromPointer
+  } = workspaceLayoutMath;
+  const candlestickPatterns = globalThis.CryptETCandlestickPatterns;
+  if (!candlestickPatterns) {
+    throw new Error('Модуль анализа свечных моделей не загружен');
+  }
+  const { candleChangePercent, detectCandlestickPattern } = candlestickPatterns;
+  const candleInspectorMath = globalThis.CryptETCandleInspector;
+  if (!candleInspectorMath) {
+    throw new Error('Модуль позиционирования карточки свечи не загружен');
+  }
+  const {
+    candleAnchorFromChart,
+    computeInspectorPlacement
+  } = candleInspectorMath;
 
   function drawSeries(
     ctx,
@@ -3141,6 +3189,8 @@
     }
     canvas.dataset.plotLeft = String(plot.left);
     canvas.dataset.plotRight = String(plot.right);
+    canvas.dataset.plotTop = String(plot.top);
+    canvas.dataset.plotBottom = String(plot.bottom);
     canvas.dataset.candleCount = String(candles.length);
     canvas.dataset.tradeMarkerCount = String(markers.filter((marker) => marker.type === 'trade').length);
     canvas.dataset.protectionLevelCount = String(levels.filter((level) => ['SL', 'TP'].some((kind) => String(level.label).startsWith(kind))).length);
@@ -3300,6 +3350,284 @@
     };
   }
 
+  function defaultManualChartHint() {
+    return state.manualMarketIsDemo
+      ? 'Демо-свечи · заявки заблокированы до восстановления котировок'
+      : 'Magic Mouse: влево/вправо — время · вверх/вниз — масштаб';
+  }
+
+  function formatCandlePrice(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return '—';
+    const digits = Math.min(12, Math.max(0, decimalPlaces(activePriceStep())));
+    return new Intl.NumberFormat('ru-RU', {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits
+    }).format(number);
+  }
+
+  function cancelManualCandleInspectorTimer(name) {
+    const timer = state[name];
+    if (timer !== null) window.clearTimeout(timer);
+    state[name] = null;
+  }
+
+  function cancelManualCandleInspectorTimers() {
+    cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+    cancelManualCandleInspectorTimer('manualCandleInspectorCloseTimer');
+    state.manualCandleInspectorPendingIndex = null;
+  }
+
+  function manualCandleInspectorIsEngaged() {
+    const inspector = $('manualCandleInspector');
+    return Boolean(
+      state.manualCandleInspectorPointerInside
+      || inspector?.matches?.(':hover')
+      || inspector?.contains(document.activeElement)
+    );
+  }
+
+  function clearManualCandleInspector({ redraw = false } = {}) {
+    cancelManualCandleInspectorTimers();
+    const hadPointer = Number.isInteger(state.chartPointerIndex);
+    state.chartPointerIndex = null;
+    state.manualCandleInspectorIndex = null;
+    state.manualCandleInspectorPointerInside = false;
+    const inspector = $('manualCandleInspector');
+    if (inspector) {
+      inspector.hidden = true;
+      inspector.removeAttribute('data-candle-index');
+    }
+    setText('manualChartHint', defaultManualChartHint());
+    if (redraw && hadPointer) redrawManualChart();
+  }
+
+  function positionManualCandleInspector(index) {
+    const inspector = $('manualCandleInspector');
+    const canvas = $('manualChart');
+    const viewport = $('manualChartViewport');
+    const candle = state.manualCandles[index];
+    if (!inspector || !canvas || !viewport || !candle) return false;
+
+    const candleStart = Number(canvas.dataset.candleStart || 0);
+    const candleCount = Number(canvas.dataset.candleCount || 0);
+    if (
+      !Number.isInteger(candleStart)
+      || !Number.isInteger(candleCount)
+      || candleCount < 1
+      || index < candleStart
+      || index >= candleStart + candleCount
+    ) return false;
+
+    const canvasRect = canvas.getBoundingClientRect();
+    const viewportRect = viewport.getBoundingClientRect();
+    const offsetX = canvasRect.left - viewportRect.left;
+    const offsetY = canvasRect.top - viewportRect.top;
+    const anchor = candleAnchorFromChart({
+      candleCount,
+      candleIndex: index,
+      candleStart,
+      close: candle.close,
+      open: candle.open,
+      plotBottom: offsetY + Number(canvas.dataset.plotBottom || canvasRect.height - 23),
+      plotLeft: offsetX + Number(canvas.dataset.plotLeft || 10),
+      plotRight: offsetX + Number(canvas.dataset.plotRight || canvasRect.width - 63),
+      plotTop: offsetY + Number(canvas.dataset.plotTop || 13),
+      priceMaximum: Number(canvas.dataset.priceMaximum),
+      priceMinimum: Number(canvas.dataset.priceMinimum)
+    });
+
+    inspector.hidden = false;
+    inspector.style.visibility = 'hidden';
+    inspector.style.setProperty('--candle-inspector-max-height', '10000px');
+    inspector.classList.add('is-measuring-collapsed');
+    const containerHeight = viewport.clientHeight || viewportRect.height;
+    const placement = computeInspectorPlacement({
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+      candleWidth: anchor.candleWidth,
+      cardHeight: inspector.offsetHeight || 180,
+      cardWidth: inspector.offsetWidth || 286,
+      containerHeight,
+      containerWidth: viewport.clientWidth || viewportRect.width,
+      gap: 7,
+      margin: 8
+    });
+    inspector.classList.remove('is-measuring-collapsed');
+    inspector.classList.toggle('is-anchor-right', placement.side === 'right');
+    inspector.classList.toggle('is-anchor-left', placement.side === 'left');
+    inspector.classList.toggle(
+      'is-overlapping-anchor',
+      placement.overlapsAnchor
+    );
+    inspector.style.left = `${placement.left}px`;
+    inspector.style.right = 'auto';
+    inspector.style.top = `${placement.top}px`;
+    inspector.style.setProperty(
+      '--candle-inspector-bridge',
+      `${placement.bridgeWidth}px`
+    );
+    inspector.style.setProperty(
+      '--candle-inspector-caret-y',
+      `${placement.caretY}px`
+    );
+    inspector.style.setProperty(
+      '--candle-inspector-max-height',
+      `${Math.max(1, containerHeight - placement.top - 8)}px`
+    );
+    inspector.style.removeProperty('visibility');
+    inspector.dataset.candleIndex = String(index);
+    return true;
+  }
+
+  function selectManualCandleInspector(index) {
+    cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+    state.manualCandleInspectorPendingIndex = null;
+    if (!Number.isInteger(index) || !state.manualCandles[index]) return;
+    state.chartPointerIndex = index;
+    redrawManualChart();
+  }
+
+  function scheduleManualCandleInspectorSelection(index) {
+    cancelManualCandleInspectorTimer('manualCandleInspectorCloseTimer');
+    if (!Number.isInteger(state.chartPointerIndex)) {
+      selectManualCandleInspector(index);
+      return;
+    }
+    if (state.chartPointerIndex === index) {
+      cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+      state.manualCandleInspectorPendingIndex = null;
+      return;
+    }
+    if (manualCandleInspectorIsEngaged()) return;
+    if (
+      state.manualCandleInspectorPendingIndex === index
+      && state.manualCandleInspectorSelectTimer !== null
+    ) return;
+    cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+    state.manualCandleInspectorPendingIndex = index;
+    state.manualCandleInspectorSelectTimer = window.setTimeout(() => {
+      state.manualCandleInspectorSelectTimer = null;
+      const pendingIndex = state.manualCandleInspectorPendingIndex;
+      state.manualCandleInspectorPendingIndex = null;
+      if (manualCandleInspectorIsEngaged()) return;
+      selectManualCandleInspector(pendingIndex);
+    }, 90);
+  }
+
+  function scheduleManualCandleInspectorClose() {
+    cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+    state.manualCandleInspectorPendingIndex = null;
+    if (manualCandleInspectorIsEngaged()) return;
+    cancelManualCandleInspectorTimer('manualCandleInspectorCloseTimer');
+    state.manualCandleInspectorCloseTimer = window.setTimeout(() => {
+      state.manualCandleInspectorCloseTimer = null;
+      if (!manualCandleInspectorIsEngaged()) {
+        clearManualCandleInspector({ redraw: true });
+      }
+    }, 180);
+  }
+
+  function renderManualCandleInspector(index) {
+    const candle = state.manualCandles[index];
+    const inspector = $('manualCandleInspector');
+    if (!candle || !inspector) {
+      clearManualCandleInspector();
+      return;
+    }
+    const derivedCloseTime = candle.time
+      + timeframeMilliseconds(state.manualTimeframe)
+      - 1;
+    const closeTime = Number.isFinite(candle.closeTime)
+      ? candle.closeTime
+      : derivedCloseTime;
+    const nextCandle = state.manualCandles[index + 1];
+    const hasFollowingCandle = Number.isFinite(nextCandle?.time)
+      && nextCandle.time > candle.time;
+    const awaitingFinalUpdate = closeTime <= Date.now()
+      && !hasFollowingCandle;
+    const forming = closeTime > Date.now() || awaitingFinalUpdate;
+    let detected = null;
+    if (!forming) {
+      try {
+        detected = detectCandlestickPattern(
+          state.manualCandles,
+          index,
+          {
+            intervalMs: timeframeMilliseconds(state.manualTimeframe),
+            tickSize: activePriceStep()
+          }
+        );
+      } catch (_) {
+        detected = null;
+      }
+    }
+    const change = candleChangePercent(candle);
+    const changeDigits = Math.abs(change || 0) < .1 ? 3 : 2;
+    const changeText = change === null
+      ? '—'
+      : `${change > 0 ? '+' : ''}${change.toFixed(changeDigits)}%`;
+    const changeNode = $('manualCandleChange');
+    if (changeNode) {
+      changeNode.textContent = changeText;
+      changeNode.className = change > 0
+        ? 'is-positive'
+        : change < 0
+          ? 'is-negative'
+          : '';
+    }
+
+    setText(
+      'manualCandleTime',
+      `${formatDateTime(candle.time, true)} · ${
+        awaitingFinalUpdate
+          ? 'ожидает финализации'
+          : forming
+            ? 'формируется'
+            : 'закрыта'
+      }${state.manualMarketIsDemo ? ' · демо' : ''}`
+    );
+    setText('manualCandleOpen', formatCandlePrice(candle.open));
+    setText('manualCandleHigh', formatCandlePrice(candle.high));
+    setText('manualCandleLow', formatCandlePrice(candle.low));
+    setText('manualCandleClose', formatCandlePrice(candle.close));
+
+    const patternNode = $('manualCandlePattern');
+    const helpNode = $('manualCandlePatternHelp');
+    const infoNode = $('manualCandlePatternInfo');
+    const patternName = awaitingFinalUpdate
+      ? 'Ожидается финализация'
+      : forming
+        ? 'Свеча формируется'
+        : detected?.name || 'Нет выраженной модели';
+    const description = awaitingFinalUpdate
+      ? 'Интервал закончился, но терминал ещё не получил следующую свечу, подтверждающую финальный OHLC. Модель пока не присваивается.'
+      : forming
+        ? 'Форма текущей свечи меняется вместе с ценой. Модель будет оценена только после закрытия интервала.'
+        : detected?.description
+          || 'Строгие геометрические условия известных свечных моделей для этой закрытой свечи не выполнены.';
+    if (patternNode) {
+      patternNode.textContent = patternName;
+      patternNode.className = detected?.direction === 'bullish'
+        ? 'is-bullish'
+        : detected?.direction === 'bearish'
+          ? 'is-bearish'
+          : '';
+    }
+    if (helpNode) {
+      helpNode.textContent = `${description} Описание формы цены, не самостоятельный торговый сигнал.`;
+    }
+    if (infoNode) {
+      infoNode.setAttribute('aria-label', `Что означает модель «${patternName}»`);
+    }
+
+    inspector.hidden = false;
+    state.manualCandleInspectorIndex = index;
+    if (!positionManualCandleInspector(index)) {
+      clearManualCandleInspector();
+    }
+  }
+
   function redrawManualChart() {
     const windowed = chartWindow(state.manualCandles, state.manualViewport);
     const canvas = $('manualChart');
@@ -3307,6 +3635,9 @@
     if (canvas) {
       canvas.dataset.candleStart = String(windowed.start);
       canvas.dataset.candleCount = String(windowed.candles.length);
+    }
+    if (Number.isInteger(state.chartPointerIndex)) {
+      renderManualCandleInspector(state.chartPointerIndex);
     }
     updateViewportUi('manual');
   }
@@ -3389,7 +3720,8 @@
     const maximumOffset = Math.max(0, candles.length - Math.min(candles.length, viewport.visibleCount));
     viewport.offsetFromLatest = Math.max(0, Math.min(maximumOffset, viewport.offsetFromLatest + Math.round(candleDelta)));
     viewport.followLive = viewport.offsetFromLatest === 0;
-    state.chartPointerIndex = null;
+    if (kind === 'manual') clearManualCandleInspector();
+    else state.chartPointerIndex = null;
     if (kind === 'manual') redrawManualChart();
     else redrawCopyChart();
   }
@@ -3413,6 +3745,7 @@
         viewport.offsetFromLatest
       ));
     }
+    if (kind === 'manual') clearManualCandleInspector();
     if (kind === 'manual') redrawManualChart();
     else redrawCopyChart();
   }
@@ -3422,6 +3755,7 @@
     viewport.followLive = true;
     viewport.offsetFromLatest = 0;
     if (resetZoom) viewport.visibleCount = 100;
+    if (kind === 'manual') clearManualCandleInspector();
     if (kind === 'manual') redrawManualChart();
     else redrawCopyChart();
   }
@@ -3770,6 +4104,7 @@
     const requestedTimeframe = state.manualTimeframe;
     const requestedMarket = state.manualMarket;
     state.manualMarketIsDemo = true;
+    clearManualCandleInspector();
     syncManualOrderControls();
     syncSpotOrderControls();
     $('manualChartLoading').classList.remove('is-hidden');
@@ -3809,9 +4144,7 @@
     setText('manualHigh24', compactPrice(Math.max(...recent.map((item) => item.high))));
     setText('manualLow24', compactPrice(Math.min(...recent.map((item) => item.low))));
     setText('manualVolume24', compactAmount(recent.reduce((sum, item) => sum + item.volume, 0)));
-    setText('manualChartHint', result.demo
-      ? 'Демо-свечи · заявки заблокированы до восстановления котировок'
-      : 'Magic Mouse: влево/вправо — время · вверх/вниз — масштаб');
+    setText('manualChartHint', defaultManualChartHint());
     syncManualOrderControls();
     syncSpotOrderControls();
     applyInstrumentSpecToTicket();
@@ -3913,7 +4246,7 @@
     state.manualTradeHistory = [];
     const preferencesSaved = persistManualUiPreferences();
     state.manualViewport = { visibleCount: 100, offsetFromLatest: 0, followLive: true };
-    state.chartPointerIndex = null;
+    clearManualCandleInspector();
     const meta = terminalSymbolMeta(state.manualSymbol);
     setText('manualSymbolTitle', `${meta.coin} / USDT`);
     setText('ticketSymbol', state.manualSymbol);
@@ -3946,7 +4279,7 @@
     state.manualTradeHistory = [];
     const preferencesSaved = persistManualUiPreferences();
     state.manualViewport = { visibleCount: 100, offsetFromLatest: 0, followLive: true };
-    state.chartPointerIndex = null;
+    clearManualCandleInspector();
     state.marketQuotes.clear();
     document.querySelectorAll('[data-manual-market]').forEach((button) => {
       const active = button.dataset.manualMarket === market;
@@ -4450,6 +4783,7 @@
       journal: ['Журнал', 'Аудит · диагностика']
     };
     if (!presentation[screen]) return;
+    if (screen !== 'manual') clearManualCandleInspector();
     closeMarketSubscription();
     stopManualContextPolling();
     closePairSelector();
@@ -4851,6 +5185,7 @@
     canvas.addEventListener('pointerdown', (event) => {
       if (event.button !== 0) return;
       event.preventDefault();
+      if (kind === 'manual') clearManualCandleInspector();
       canvas.setPointerCapture?.(event.pointerId);
       const viewport = currentViewport();
       state.chartDrag = {
@@ -4883,33 +5218,130 @@
       const rect = canvas.getBoundingClientRect();
       const left = Number(canvas.dataset.plotLeft || 10);
       const right = Number(canvas.dataset.plotRight || rect.width - 63);
+      const top = Number(canvas.dataset.plotTop || 13);
+      const bottom = Number(canvas.dataset.plotBottom || rect.height - 23);
       const count = Number(canvas.dataset.candleCount || 0);
       const sourceStart = Number(canvas.dataset.candleStart || 0);
       if (!count) return;
-      const x = Math.max(left, Math.min(right, event.clientX - rect.left));
-      const localIndex = Math.max(0, Math.min(count - 1, Math.floor(((x - left) / Math.max(1, right - left)) * count)));
-      state.chartPointerIndex = sourceStart + localIndex;
-      const candle = state.manualCandles[state.chartPointerIndex];
-      if (candle) setText('manualChartHint', `${formatDateTime(candle.time, true)} · O ${compactPrice(candle.open)} H ${compactPrice(candle.high)} L ${compactPrice(candle.low)} C ${compactPrice(candle.close)}`);
-      redrawManualChart();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      if (x < left || x > right || y < top || y > bottom) {
+        if (Number.isInteger(state.chartPointerIndex)) {
+          scheduleManualCandleInspectorClose();
+        }
+        return;
+      }
+      const localIndex = Math.max(0, Math.min(
+        count - 1,
+        Math.floor(((x - left) / Math.max(1, right - left)) * count)
+      ));
+      const nextIndex = sourceStart + localIndex;
+      scheduleManualCandleInspectorSelection(nextIndex);
     });
 
     const finishDrag = (event) => {
-      if (state.chartDrag?.kind !== kind) return;
-      try { canvas.releasePointerCapture?.(event.pointerId); } catch (_) { /* already released */ }
+      const drag = state.chartDrag;
+      if (
+        drag?.kind !== kind
+        || (
+          Number.isInteger(event?.pointerId)
+          && drag.pointerId !== event.pointerId
+        )
+      ) return;
       state.chartDrag = null;
+      try { canvas.releasePointerCapture?.(event.pointerId); } catch (_) { /* already released */ }
       viewportNode.classList.remove('is-dragging');
     };
     canvas.addEventListener('pointerup', finishDrag);
     canvas.addEventListener('pointercancel', finishDrag);
-    canvas.addEventListener('pointerleave', () => {
+    canvas.addEventListener('lostpointercapture', finishDrag);
+    viewportNode.addEventListener('pointerleave', () => {
       if (state.chartDrag?.kind === kind || kind !== 'manual') return;
-      state.chartPointerIndex = null;
-      setText('manualChartHint', 'Magic Mouse: влево/вправо — время · вверх/вниз — масштаб');
-      redrawManualChart();
+      scheduleManualCandleInspectorClose();
+    });
+    if (kind === 'manual') {
+      const inspector = $('manualCandleInspector');
+      inspector?.addEventListener('pointerenter', () => {
+        state.manualCandleInspectorPointerInside = true;
+        cancelManualCandleInspectorTimers();
+      });
+      inspector?.addEventListener('pointerleave', () => {
+        state.manualCandleInspectorPointerInside = false;
+        scheduleManualCandleInspectorClose();
+      });
+      inspector?.addEventListener('focusin', () => {
+        cancelManualCandleInspectorTimers();
+      });
+      inspector?.addEventListener('focusout', (event) => {
+        if (inspector.contains(event.relatedTarget)) return;
+        scheduleManualCandleInspectorClose();
+      });
+    }
+    viewportNode.addEventListener('keydown', (event) => {
+      if (
+        kind === 'manual'
+        && event.key === 'Escape'
+        && Number.isInteger(state.chartPointerIndex)
+      ) {
+        event.preventDefault();
+        clearManualCandleInspector({ redraw: true });
+        canvas.focus({ preventScroll: true });
+      }
     });
     canvas.addEventListener('keydown', (event) => {
-      if (event.key === 'ArrowLeft') {
+      const inspectWithKeyboard = (direction = 0, focusInfo = false) => {
+        if (kind !== 'manual' || state.manualCandles.length < 2) return false;
+        const windowed = chartWindow(
+          state.manualCandles,
+          state.manualViewport
+        );
+        const latestClassifiable = Math.min(
+          windowed.end - 1,
+          state.manualCandles.length - 2
+        );
+        if (latestClassifiable < windowed.start) return false;
+        const selected = Number.isInteger(state.chartPointerIndex)
+          && state.chartPointerIndex >= windowed.start
+          && state.chartPointerIndex <= latestClassifiable
+          ? state.chartPointerIndex
+          : latestClassifiable;
+        const nextIndex = Math.max(
+          windowed.start,
+          Math.min(latestClassifiable, selected + direction)
+        );
+        state.chartPointerIndex = nextIndex;
+        renderManualCandleInspector(nextIndex);
+        redrawManualChart();
+        if (focusInfo) {
+          window.requestAnimationFrame(
+            () => $('manualCandlePatternInfo')?.focus()
+          );
+        }
+        return true;
+      };
+      if (
+        kind === 'manual'
+        && event.shiftKey
+        && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+      ) {
+        event.preventDefault();
+        inspectWithKeyboard(event.key === 'ArrowLeft' ? -1 : 1);
+      } else if (
+        kind === 'manual'
+        && !event.metaKey
+        && !event.ctrlKey
+        && event.key.toLowerCase() === 'i'
+      ) {
+        event.preventDefault();
+        inspectWithKeyboard(0, true);
+      } else if (
+        kind === 'manual'
+        && event.key === 'Escape'
+        && Number.isInteger(state.chartPointerIndex)
+      ) {
+        event.preventDefault();
+        clearManualCandleInspector({ redraw: true });
+      } else if (event.key === 'ArrowLeft') {
         event.preventDefault();
         panChart(kind, 5);
       } else if (event.key === 'ArrowRight') {
@@ -4939,7 +5371,8 @@
       'active_indicators',
       'sidebar_collapsed',
       'chart_refresh_ms',
-      'saved_manual_leverage'
+      'saved_manual_leverage',
+      'manual_layout'
     ].sort();
     const fields = Object.keys(saved).sort();
     if (
@@ -4982,6 +5415,23 @@
     ) {
       throw new Error('Некорректное сохранённое плечо');
     }
+    const layout = saved.manual_layout;
+    const layoutFields = layout && typeof layout === 'object' && !Array.isArray(layout)
+      ? Object.keys(layout).sort()
+      : [];
+    if (
+      layoutFields.length !== 2
+      || layoutFields[0] !== 'column_percent'
+      || layoutFields[1] !== 'row_percent'
+      || !Number.isInteger(layout.column_percent)
+      || layout.column_percent < 35
+      || layout.column_percent > 75
+      || !Number.isInteger(layout.row_percent)
+      || layout.row_percent < 50
+      || layout.row_percent > 75
+    ) {
+      throw new Error('Некорректные размеры торгового пространства');
+    }
     return {
       manualSymbol: symbol,
       manualMarket: saved.manual_market,
@@ -4989,7 +5439,8 @@
       activeIndicators: new Set(saved.active_indicators),
       sidebarCollapsed: saved.sidebar_collapsed,
       chartRefreshMs: saved.chart_refresh_ms,
-      savedManualLeverage: saved.saved_manual_leverage
+      savedManualLeverage: saved.saved_manual_leverage,
+      manualLayout: normalizeManualLayout(saved.manual_layout)
     };
   }
 
@@ -5002,6 +5453,7 @@
     state.sidebarCollapsed = preferences.sidebarCollapsed;
     state.chartRefreshMs = preferences.chartRefreshMs;
     state.savedManualLeverage = preferences.savedManualLeverage;
+    state.manualLayout = preferences.manualLayout;
   }
 
   async function loadDurableUiPreferences() {
@@ -5031,7 +5483,8 @@
       active_indicators: [...state.activeIndicators],
       sidebar_collapsed: state.sidebarCollapsed,
       chart_refresh_ms: state.chartRefreshMs,
-      saved_manual_leverage: state.savedManualLeverage
+      saved_manual_leverage: state.savedManualLeverage,
+      manual_layout: persistedManualLayout(state.manualLayout)
     };
   }
 
@@ -5067,6 +5520,393 @@
         return null;
       });
     return state.uiPreferencesWrite;
+  }
+
+  let manualLayoutPositionFrame = null;
+
+  function manualLayoutGeometry() {
+    const layout = $('manualLayout');
+    if (!layout) return null;
+    const rect = layout.getBoundingClientRect();
+    const styles = window.getComputedStyle(layout);
+    const numericStyle = (name) => finiteNumber(parseFloat(styles[name]), 0);
+    return {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+      paddingLeft: numericStyle('paddingLeft'),
+      paddingRight: numericStyle('paddingRight'),
+      paddingTop: numericStyle('paddingTop'),
+      paddingBottom: numericStyle('paddingBottom'),
+      columnGap: numericStyle('columnGap'),
+      rowGap: numericStyle('rowGap'),
+      leftMinimum: 460,
+      rightMinimum: 400,
+      topMinimum: 540,
+      bottomMinimum: 320
+    };
+  }
+
+  function updateManualLayoutAria() {
+    const geometry = manualLayoutGeometry();
+    if (!geometry) return;
+    const limits = layoutLimits(geometry);
+    const effective = effectiveManualLayout(
+      state.manualLayout,
+      geometry
+    );
+    const integerBounds = (minimumValue, maximumValue) => {
+      let minimum = Math.ceil(minimumValue);
+      let maximum = Math.floor(maximumValue);
+      if (minimum > maximum) {
+        minimum = Math.round((minimumValue + maximumValue) / 2);
+        maximum = minimum;
+      }
+      return { minimum, maximum };
+    };
+    const column = $('manualColumnResizeHandle');
+    const row = $('manualRowResizeHandle');
+    if (column) {
+      const { minimum, maximum } = integerBounds(
+        limits.columnMinimum,
+        limits.columnMaximum
+      );
+      const current = Math.max(
+        minimum,
+        Math.min(maximum, Math.round(effective.columnPercent))
+      );
+      column.setAttribute('aria-valuemin', String(minimum));
+      column.setAttribute('aria-valuemax', String(maximum));
+      column.setAttribute('aria-valuenow', String(current));
+      column.setAttribute(
+        'aria-valuetext',
+        `График и стакан: ${current}%; заявка и позиции: ${100 - current}%`
+      );
+    }
+    if (row) {
+      const { minimum, maximum } = integerBounds(
+        limits.rowMinimum,
+        limits.rowMaximum
+      );
+      const current = Math.max(
+        minimum,
+        Math.min(maximum, Math.round(effective.rowPercent))
+      );
+      row.setAttribute('aria-valuemin', String(minimum));
+      row.setAttribute('aria-valuemax', String(maximum));
+      row.setAttribute('aria-valuenow', String(current));
+      row.setAttribute(
+        'aria-valuetext',
+        `Верхний ряд: ${current}%; нижний ряд: ${100 - current}%`
+      );
+    }
+  }
+
+  function positionManualResizeHandles() {
+    manualLayoutPositionFrame = null;
+    const layout = $('manualLayout');
+    if (!layout || layout.classList.contains('is-stacked')) return;
+    const chart = $('manualChartPanel');
+    const ticket = $('manualOrderTicket');
+    const book = $('manualOrderBook');
+    const positions = $('manualTradingDataPanel');
+    const column = $('manualColumnResizeHandle');
+    const row = $('manualRowResizeHandle');
+    const center = $('manualCenterResizeHandle');
+    if (!chart || !ticket || !book || !positions || !column || !row || !center) return;
+    const layoutRect = layout.getBoundingClientRect();
+    const chartRect = chart.getBoundingClientRect();
+    const ticketRect = ticket.getBoundingClientRect();
+    const bookRect = book.getBoundingClientRect();
+    const positionsRect = positions.getBoundingClientRect();
+    const columnX = ((chartRect.right + ticketRect.left) / 2) - layoutRect.left;
+    const rowY = ((chartRect.bottom + bookRect.top) / 2) - layoutRect.top;
+    const contentTop = Math.min(chartRect.top, ticketRect.top) - layoutRect.top;
+    const contentBottom = Math.max(bookRect.bottom, positionsRect.bottom) - layoutRect.top;
+    const contentLeft = Math.min(chartRect.left, bookRect.left) - layoutRect.left;
+    const contentRight = Math.max(ticketRect.right, positionsRect.right) - layoutRect.left;
+
+    column.style.left = `${columnX}px`;
+    column.style.top = `${contentTop}px`;
+    column.style.height = `${Math.max(0, contentBottom - contentTop)}px`;
+    row.style.left = `${contentLeft}px`;
+    row.style.top = `${rowY}px`;
+    row.style.width = `${Math.max(0, contentRight - contentLeft)}px`;
+    center.style.left = `${columnX}px`;
+    center.style.top = `${rowY}px`;
+    updateManualLayoutAria();
+  }
+
+  function scheduleManualLayoutPosition() {
+    if (manualLayoutPositionFrame !== null) return;
+    manualLayoutPositionFrame = window.requestAnimationFrame(
+      positionManualResizeHandles
+    );
+  }
+
+  function applyManualLayout(value = state.manualLayout) {
+    const layout = $('manualLayout');
+    state.manualLayout = normalizeManualLayout(value);
+    if (!layout) return;
+    const column = state.manualLayout.columnPercent;
+    const row = state.manualLayout.rowPercent;
+    layout.style.setProperty('--manual-left-track', `${column}fr`);
+    layout.style.setProperty('--manual-right-track', `${100 - column}fr`);
+    layout.style.setProperty('--manual-top-track', `${row}fr`);
+    layout.style.setProperty('--manual-bottom-track', `${100 - row}fr`);
+    updateManualLayoutAria();
+    scheduleManualLayoutPosition();
+  }
+
+  function setupResizableManualWorkspace() {
+    const layout = $('manualLayout');
+    if (!layout) return;
+    const handles = [
+      $('manualColumnResizeHandle'),
+      $('manualRowResizeHandle'),
+      $('manualCenterResizeHandle')
+    ].filter(Boolean);
+    let resizeSession = null;
+    let pendingPointer = null;
+    let resizeFrame = null;
+    let keyboardPersistTimer = null;
+    let keyboardPersistPending = false;
+
+    const isStacked = () => layout.classList.contains('is-stacked');
+    const syncLayoutMode = () => {
+      const stacked = layout.getBoundingClientRect().width < 900
+        || window.matchMedia?.('(max-width: 1060px)')?.matches;
+      layout.classList.toggle('is-stacked', Boolean(stacked));
+      handles.forEach((handle) => {
+        const pointerOnly = handle.dataset.resizeAxis === 'both';
+        handle.tabIndex = stacked || pointerOnly ? -1 : 0;
+        handle.setAttribute(
+          'aria-hidden',
+          String(Boolean(stacked || pointerOnly))
+        );
+      });
+      scheduleManualLayoutPosition();
+    };
+    const clearResizeFrame = () => {
+      if (resizeFrame !== null) {
+        window.cancelAnimationFrame(resizeFrame);
+        resizeFrame = null;
+      }
+    };
+    const applyPendingPointer = () => {
+      resizeFrame = null;
+      if (!resizeSession || !pendingPointer) return;
+      state.manualLayout = ratiosFromPointer(
+        state.manualLayout,
+        resizeSession.axis,
+        pendingPointer,
+        resizeSession.geometry
+      );
+      pendingPointer = null;
+      applyManualLayout(state.manualLayout);
+    };
+    const queuePointer = (event) => {
+      pendingPointer = { clientX: event.clientX, clientY: event.clientY };
+      if (resizeFrame === null) {
+        resizeFrame = window.requestAnimationFrame(applyPendingPointer);
+      }
+    };
+    const bodyResizeClass = (axis) => `is-resizing-${axis}`;
+    const finishResize = (event, { persist = true } = {}) => {
+      const session = resizeSession;
+      if (
+        !session
+        || (
+          Number.isInteger(event?.pointerId)
+          && event.pointerId !== session.pointerId
+        )
+      ) return;
+      if (pendingPointer) {
+        clearResizeFrame();
+        applyPendingPointer();
+      }
+      resizeSession = null;
+      pendingPointer = null;
+      document.body.classList.remove(bodyResizeClass(session.axis));
+      session.handle.classList.remove('is-active');
+      try {
+        session.handle.releasePointerCapture?.(session.pointerId);
+      } catch (_) {
+        /* Pointer capture may already be released by the browser. */
+      }
+      if (persist) persistManualUiPreferences();
+    };
+    const clearKeyboardPersistTimer = () => {
+      window.clearTimeout(keyboardPersistTimer);
+      keyboardPersistTimer = null;
+    };
+    const flushKeyboardPersist = () => {
+      clearKeyboardPersistTimer();
+      if (!keyboardPersistPending) return;
+      keyboardPersistPending = false;
+      persistManualUiPreferences();
+    };
+    const cancelKeyboardPersist = () => {
+      clearKeyboardPersistTimer();
+      keyboardPersistPending = false;
+    };
+    const scheduleKeyboardPersist = () => {
+      clearKeyboardPersistTimer();
+      keyboardPersistPending = true;
+      keyboardPersistTimer = window.setTimeout(
+        flushKeyboardPersist,
+        180
+      );
+    };
+    const resetAxis = (axis) => {
+      cancelKeyboardPersist();
+      const next = { ...state.manualLayout };
+      if (axis === 'column' || axis === 'both') {
+        next.columnPercent = DEFAULT_MANUAL_LAYOUT.columnPercent;
+      }
+      if (axis === 'row' || axis === 'both') {
+        next.rowPercent = DEFAULT_MANUAL_LAYOUT.rowPercent;
+      }
+      applyManualLayout(next);
+      persistManualUiPreferences();
+    };
+    const handleKeyboard = (event) => {
+      if (isStacked()) return;
+      const axis = event.currentTarget.dataset.resizeAxis;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        resetAxis(axis);
+        return;
+      }
+      const geometry = manualLayoutGeometry();
+      if (!geometry) return;
+      const limits = layoutLimits(geometry);
+      const effective = effectiveManualLayout(
+        state.manualLayout,
+        geometry
+      );
+      const step = event.shiftKey ? 5 : 1;
+      const next = { ...state.manualLayout };
+      let handled = false;
+      if (
+        (axis === 'column' || axis === 'both')
+        && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+      ) {
+        next.columnPercent = Math.max(
+          limits.columnMinimum,
+          Math.min(
+            limits.columnMaximum,
+            effective.columnPercent
+              + (event.key === 'ArrowLeft' ? -step : step)
+          )
+        );
+        handled = true;
+      }
+      if (
+        (axis === 'row' || axis === 'both')
+        && (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+      ) {
+        next.rowPercent = Math.max(
+          limits.rowMinimum,
+          Math.min(
+            limits.rowMaximum,
+            effective.rowPercent
+              + (event.key === 'ArrowUp' ? -step : step)
+          )
+        );
+        handled = true;
+      }
+      if (event.key === 'Home') {
+        if (axis === 'column') next.columnPercent = limits.columnMinimum;
+        else if (axis === 'row') next.rowPercent = limits.rowMinimum;
+        else return;
+        handled = true;
+      }
+      if (event.key === 'End') {
+        if (axis === 'column') next.columnPercent = limits.columnMaximum;
+        else if (axis === 'row') next.rowPercent = limits.rowMaximum;
+        else return;
+        handled = true;
+      }
+      if (!handled) return;
+      event.preventDefault();
+      const nextEffective = effectiveManualLayout(next, geometry);
+      const changesColumn = (
+        axis === 'column' || axis === 'both'
+      ) && Math.abs(
+        nextEffective.columnPercent - effective.columnPercent
+      ) > 1e-6;
+      const changesRow = (
+        axis === 'row' || axis === 'both'
+      ) && Math.abs(
+        nextEffective.rowPercent - effective.rowPercent
+      ) > 1e-6;
+      if (!changesColumn && !changesRow) return;
+      applyManualLayout(next);
+      scheduleKeyboardPersist();
+    };
+
+    handles.forEach((handle) => {
+      handle.addEventListener('pointerdown', (event) => {
+        if (isStacked() || event.button !== 0 || resizeSession) return;
+        const geometry = manualLayoutGeometry();
+        if (!geometry) return;
+        flushKeyboardPersist();
+        event.preventDefault();
+        handle.focus({ preventScroll: true });
+        resizeSession = {
+          axis: handle.dataset.resizeAxis,
+          geometry,
+          handle,
+          pointerId: event.pointerId
+        };
+        handle.classList.add('is-active');
+        document.body.classList.add(bodyResizeClass(resizeSession.axis));
+        handle.setPointerCapture?.(event.pointerId);
+      });
+      handle.addEventListener('pointermove', (event) => {
+        if (!resizeSession || resizeSession.pointerId !== event.pointerId) return;
+        queuePointer(event);
+      });
+      handle.addEventListener('pointerup', finishResize);
+      handle.addEventListener('pointercancel', finishResize);
+      handle.addEventListener('lostpointercapture', finishResize);
+      handle.addEventListener('dblclick', (event) => {
+        event.preventDefault();
+        resetAxis(handle.dataset.resizeAxis);
+      });
+      handle.addEventListener('keydown', handleKeyboard);
+      handle.addEventListener('keyup', (event) => {
+        if (
+          [
+            'ArrowLeft',
+            'ArrowRight',
+            'ArrowUp',
+            'ArrowDown',
+            'Home',
+            'End'
+          ].includes(event.key)
+        ) flushKeyboardPersist();
+      });
+    });
+    window.addEventListener('blur', (event) => {
+      finishResize(event);
+      flushKeyboardPersist();
+    });
+    window.addEventListener('pagehide', flushKeyboardPersist);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        finishResize(null);
+        flushKeyboardPersist();
+      }
+    });
+    if ('ResizeObserver' in window) {
+      const observer = new ResizeObserver(syncLayoutMode);
+      observer.observe(layout);
+    }
+    syncLayoutMode();
+    applyManualLayout(state.manualLayout);
   }
 
   function applyManualUiPreferences() {
@@ -5120,7 +5960,7 @@
       state.manualTimeframe = button.dataset.timeframe;
       const preferencesSaved = persistManualUiPreferences();
       state.manualViewport = { visibleCount: 100, offsetFromLatest: 0, followLive: true };
-      state.chartPointerIndex = null;
+      clearManualCandleInspector();
       $('manualTimeframes').querySelectorAll('button').forEach((item) => item.classList.toggle('is-active', item === button));
       await loadManualCandles();
       if (state.manualTimeframe === button.dataset.timeframe) restartMarketSubscription();
@@ -5138,6 +5978,7 @@
     });
     setupInteractiveChart('manual');
     setupInteractiveChart('copy');
+    setupResizableManualWorkspace();
     $('manualFollowButton').addEventListener('click', () => followLatestCandle('manual'));
     $('manualResetChartButton').addEventListener('click', () => followLatestCandle('manual', true));
     $('copyFollowButton').addEventListener('click', () => followLatestCandle('copy'));
@@ -5215,9 +6056,15 @@
     $('copyKillSwitchButton').addEventListener('click', openKillSwitchDialog);
 
     if ('ResizeObserver' in window) {
+      let chartResizeFrame = null;
       const resizeObserver = new ResizeObserver(() => {
-        if (state.appScreen === 'manual') redrawManualChart();
-        if (state.appScreen === 'copy') redrawCopyChart();
+        if (chartResizeFrame !== null) return;
+        chartResizeFrame = window.requestAnimationFrame(() => {
+          chartResizeFrame = null;
+          if (state.appScreen === 'manual') redrawManualChart();
+          if (state.appScreen === 'copy') redrawCopyChart();
+          scheduleManualLayoutPosition();
+        });
       });
       resizeObserver.observe($('manualChart').parentElement);
       resizeObserver.observe($('copyChart').parentElement);
@@ -5361,6 +6208,7 @@
 
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
+        clearManualCandleInspector();
         closeMarketSubscription();
         stopManualContextPolling();
       } else {

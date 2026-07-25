@@ -307,6 +307,22 @@ class ProfileInput(BaseModel):
         return self
 
 
+class ManualLayoutInput(BaseModel):
+    """Validated resize ratios for the desktop four-panel workspace."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    column_percent: int = Field(ge=35, le=75, strict=True)
+    row_percent: int = Field(ge=50, le=75, strict=True)
+
+    @field_validator("column_percent", "row_percent", mode="before")
+    @classmethod
+    def reject_boolean_layout_numbers(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Размер области не может быть логическим значением")
+        return value
+
+
 class UIPreferencesInput(BaseModel):
     """Credential-free UI preferences persisted by the native backend."""
 
@@ -321,6 +337,7 @@ class UIPreferencesInput(BaseModel):
     sidebar_collapsed: bool
     chart_refresh_ms: Literal[1000, 2000, 5000]
     saved_manual_leverage: int | None = Field(ge=1, le=1_000)
+    manual_layout: ManualLayoutInput
 
     @field_validator("manual_symbol")
     @classmethod

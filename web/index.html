@@ -8,7 +8,7 @@
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
   <title>CryptET Trader — торговый терминал</title>
-  <link rel="stylesheet" href="/styles.css?v=0.7.2">
+  <link rel="stylesheet" href="/styles.css?v=0.8.1">
 </head>
 <body>
   <a class="skip-link" href="#mainContent">К основному содержимому</a>
@@ -52,7 +52,7 @@
         <span class="safety-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5.1 3.4 9.8 8 11 4.6-1.2 8-5.9 8-11V5zm0 4a3 3 0 0 1 3 3v1h1v6H8v-6h1V9a3 3 0 0 1 3-3m0 2a1 1 0 0 0-1 1v1h2V9a1 1 0 0 0-1-1"/></svg></span>
         <div><strong>Ключи хранятся локально</strong><p>Никогда не включайте вывод средств для API-ключа.</p></div>
       </div>
-      <div class="sidebar-footer"><span>v0.7.2</span><span class="local-dot"></span><span>локально</span></div>
+      <div class="sidebar-footer"><span>v0.8.1</span><span class="local-dot"></span><span>локально</span></div>
     </aside>
 
     <main class="main" id="mainContent">
@@ -171,8 +171,8 @@
               <span class="workspace-switcher-note" id="manualMarketDescription">Бессрочные контракты USDT · маржинальная торговля</span>
             </div>
 
-            <div class="manual-layout">
-              <section class="chart-panel terminal-panel" aria-label="График выбранного рынка">
+            <div class="manual-layout" id="manualLayout">
+              <section class="chart-panel terminal-panel" id="manualChartPanel" aria-label="График выбранного рынка">
                 <div class="instrument-bar">
                   <div class="instrument-selector">
                     <button class="instrument-title instrument-selector-button" id="pairSelectorButton" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="pairSelectorDropdown">
@@ -215,14 +215,37 @@
                   </div>
                 </div>
                 <div class="chart-canvas-wrap is-interactive" id="manualChartViewport">
-                  <canvas id="manualChart" role="img" tabindex="0" aria-label="Интерактивный график японских свечей. B отмечает фактическую покупку, S — фактическую продажу; линии показывают SL и TP открытых позиций. Горизонтальная прокрутка Magic Mouse перемещает график по времени, вертикальная изменяет масштаб."></canvas>
+                  <canvas id="manualChart" role="img" tabindex="0" aria-label="Интерактивный график японских свечей. B отмечает фактическую покупку, S — фактическую продажу; линии показывают SL и TP открытых позиций. Горизонтальная прокрутка Magic Mouse перемещает график по времени, вертикальная изменяет масштаб. Клавиша I открывает анализ последней закрытой свечи, Shift со стрелками выбирает соседнюю свечу."></canvas>
+                  <div class="candle-inspector" id="manualCandleInspector" role="group" aria-label="Параметры выбранной свечи" hidden>
+                    <div class="candle-inspector-content">
+                      <div class="candle-inspector-heading">
+                        <strong id="manualCandleTime">—</strong>
+                        <span id="manualCandleChange">—</span>
+                      </div>
+                      <dl class="candle-ohlc">
+                        <div class="is-open"><dt>Открытие</dt><dd id="manualCandleOpen">—</dd></div>
+                        <div class="is-close"><dt>Закрытие</dt><dd id="manualCandleClose">—</dd></div>
+                        <div class="is-high"><dt>Максимум</dt><dd id="manualCandleHigh">—</dd></div>
+                        <div class="is-low"><dt>Минимум</dt><dd id="manualCandleLow">—</dd></div>
+                      </dl>
+                      <div class="candle-pattern-block">
+                        <span class="candle-pattern-label">Свечная модель</span>
+                        <div class="candle-pattern-title">
+                          <strong id="manualCandlePattern">Нет выраженной модели</strong>
+                          <button class="candle-pattern-info" id="manualCandlePatternInfo" type="button" aria-label="Что означает эта свечная модель" aria-describedby="manualCandlePatternHelp">i</button>
+                        </div>
+                        <p class="candle-pattern-help" id="manualCandlePatternHelp" role="tooltip">Форма оценивается по OHLC и локальному тренду. Это не самостоятельный торговый сигнал.</p>
+                      </div>
+                      <small class="candle-analysis-note">Модель требует контекста и подтверждения следующими свечами.</small>
+                    </div>
+                  </div>
                   <div class="chart-crosshair-label" id="manualChartHint" role="status" aria-live="polite">Magic Mouse: влево/вправо — время · вверх/вниз — масштаб</div>
                   <div class="chart-loading" id="manualChartLoading" role="status" aria-live="polite"><span class="table-loader"></span>Загрузка свечей…</div>
                   <div class="chart-gesture-help" aria-hidden="true">↔ время · ↕ масштаб</div>
                 </div>
               </section>
 
-              <aside class="order-ticket terminal-panel" aria-label="Создание ордера">
+              <aside class="order-ticket terminal-panel" id="manualOrderTicket" aria-label="Создание ордера">
                 <div class="terminal-panel-heading"><div><span class="terminal-kicker">Новая заявка</span><strong id="ticketSymbol">BTCUSDT</strong></div><span class="available-balance"><span id="ticketBalanceLabel">Доступно</span><b id="ticketBalance">—</b></span></div>
                 <form id="manualOrderForm" data-order-ticket="futures" novalidate>
                   <fieldset class="ticket-side"><legend class="visually-hidden">Направление позиции</legend><label><input type="radio" name="manualSide" value="Buy" checked><span class="long">Лонг</span></label><label><input type="radio" name="manualSide" value="Sell"><span class="short">Шорт</span></label></fieldset>
@@ -374,6 +397,9 @@
                   </div>
                 </div>
               </section>
+              <div class="workspace-resize-handle is-column" id="manualColumnResizeHandle" role="separator" tabindex="0" title="Потяните влево или вправо. Двойной щелчок — сброс." aria-label="Изменить ширину левой и правой колонок" aria-orientation="vertical" aria-controls="manualChartPanel manualOrderTicket manualOrderBook manualTradingDataPanel" aria-valuemin="35" aria-valuemax="75" aria-valuenow="64" data-resize-axis="column"><span aria-hidden="true"></span></div>
+              <div class="workspace-resize-handle is-row" id="manualRowResizeHandle" role="separator" tabindex="0" title="Потяните вверх или вниз. Двойной щелчок — сброс." aria-label="Изменить высоту верхнего и нижнего ряда" aria-orientation="horizontal" aria-controls="manualChartPanel manualOrderTicket manualOrderBook manualTradingDataPanel" aria-valuemin="50" aria-valuemax="75" aria-valuenow="66" data-resize-axis="row"><span aria-hidden="true"></span></div>
+              <div class="workspace-resize-handle is-center" id="manualCenterResizeHandle" tabindex="-1" title="Потяните в любом направлении. Двойной щелчок — сброс." aria-hidden="true" data-resize-axis="both"><span aria-hidden="true"></span></div>
             </div>
           </section>
         </section>
@@ -569,7 +595,10 @@
 
   <template id="pairRowTemplate"><tr class="pair-row"><td><label class="table-switch"><input class="pair-enabled" type="checkbox" aria-label="Включить пару"><span aria-hidden="true"></span></label></td><td><input class="table-input pair-symbol" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Торговая пара" pattern="[A-Za-z0-9]{4,20}" required></td><td><div class="table-input-wrap"><input class="table-input pair-leverage" type="number" min="1" max="100" step="1" placeholder="Общее" aria-label="Плечо"><span>×</span></div></td><td><div class="table-input-wrap"><input class="table-input pair-order-usdt" type="number" min="1" step="0.01" placeholder="Общий" aria-label="Объём ордера"><span>USDT</span></div></td><td><button class="row-action remove-pair" type="button" aria-label="Удалить пару" title="Удалить"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6zm3-9h2v8H9zm4 0h2v8h-2zm2.5-6-1-1h-5l-1 1H5v2h14V4z"/></svg></button></td></tr></template>
 
-  <script src="/indicator_math.js?v=0.7.2" defer></script>
-  <script src="/app.js?v=0.7.2" defer></script>
+  <script src="/indicator_math.js?v=0.8.1" defer></script>
+  <script src="/workspace_layout.js?v=0.8.1" defer></script>
+  <script src="/candle_inspector.js?v=0.8.1" defer></script>
+  <script src="/candlestick_patterns.js?v=0.8.1" defer></script>
+  <script src="/app.js?v=0.8.1" defer></script>
 </body>
 </html>

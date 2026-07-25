@@ -12,7 +12,7 @@ import os
 import stat
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -21,8 +21,9 @@ ALLOWED_INDICATORS = ("MA", "EMA", "BOLL", "SAR", "AVL")
 ALLOWED_TIMEFRAMES = ("1m", "5m", "15m", "1h", "4h", "1d")
 ALLOWED_REFRESH_INTERVALS = (1_000, 2_000, 5_000)
 _STORAGE_SCHEMA = "cryptet-ui-preferences"
-_STORAGE_VERSION = 1
-_PREFERENCE_FIELDS = {
+_STORAGE_VERSION = 2
+_LEGACY_STORAGE_VERSION = 1
+_LEGACY_PREFERENCE_FIELDS = {
     "manual_symbol",
     "manual_market",
     "manual_timeframe",
@@ -31,10 +32,26 @@ _PREFERENCE_FIELDS = {
     "chart_refresh_ms",
     "saved_manual_leverage",
 }
+_PREFERENCE_FIELDS = _LEGACY_PREFERENCE_FIELDS | {"manual_layout"}
+_MANUAL_LAYOUT_FIELDS = {"column_percent", "row_percent"}
 
 
 class UIPreferencesStoreError(RuntimeError):
     """Raised when UI preferences are invalid or cannot be persisted."""
+
+
+@dataclass(frozen=True, slots=True)
+class ManualLayoutPreferences:
+    """Desktop split ratios for the four-panel manual trading workspace."""
+
+    column_percent: int = 64
+    row_percent: int = 66
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "column_percent": self.column_percent,
+            "row_percent": self.row_percent,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +65,9 @@ class UIPreferences:
     sidebar_collapsed: bool = False
     chart_refresh_ms: int = 2_000
     saved_manual_leverage: int | None = None
+    manual_layout: ManualLayoutPreferences = field(
+        default_factory=ManualLayoutPreferences
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,11 +78,16 @@ class UIPreferences:
             "sidebar_collapsed": self.sidebar_collapsed,
             "chart_refresh_ms": self.chart_refresh_ms,
             "saved_manual_leverage": self.saved_manual_leverage,
+            "manual_layout": self.manual_layout.to_dict(),
         }
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "UIPreferences":
-        if set(map(str, value.keys())) != _PREFERENCE_FIELDS:
+        fields = set(map(str, value.keys()))
+        if (
+            fields != _LEGACY_PREFERENCE_FIELDS
+            and fields != _PREFERENCE_FIELDS
+        ):
             raise UIPreferencesStoreError(
                 "UI preferences contain missing or unsupported fields"
             )
@@ -124,6 +149,39 @@ class UIPreferences:
                 "saved_manual_leverage must be null or an integer from 1 to 1000"
             )
 
+        layout = ManualLayoutPreferences()
+        if "manual_layout" in fields:
+            raw_layout = value.get("manual_layout")
+            if (
+                not isinstance(raw_layout, Mapping)
+                or set(map(str, raw_layout.keys())) != _MANUAL_LAYOUT_FIELDS
+            ):
+                raise UIPreferencesStoreError(
+                    "manual_layout must contain column_percent and row_percent"
+                )
+            column_percent = raw_layout.get("column_percent")
+            row_percent = raw_layout.get("row_percent")
+            if (
+                isinstance(column_percent, bool)
+                or not isinstance(column_percent, int)
+                or not 35 <= column_percent <= 75
+            ):
+                raise UIPreferencesStoreError(
+                    "manual_layout.column_percent must be an integer from 35 to 75"
+                )
+            if (
+                isinstance(row_percent, bool)
+                or not isinstance(row_percent, int)
+                or not 50 <= row_percent <= 75
+            ):
+                raise UIPreferencesStoreError(
+                    "manual_layout.row_percent must be an integer from 50 to 75"
+                )
+            layout = ManualLayoutPreferences(
+                column_percent=column_percent,
+                row_percent=row_percent,
+            )
+
         return cls(
             manual_symbol=manual_symbol,
             manual_market=manual_market,
@@ -132,6 +190,7 @@ class UIPreferences:
             sidebar_collapsed=sidebar_collapsed,
             chart_refresh_ms=chart_refresh_ms,
             saved_manual_leverage=leverage,
+            manual_layout=layout,
         )
 
 
@@ -156,25 +215,41 @@ class UIPreferencesStore:
                 raise UIPreferencesStoreError(
                     "Cannot read the local UI preferences"
                 ) from exc
+            version = raw.get("version") if isinstance(raw, Mapping) else None
+            preferences = (
+                raw.get("preferences") if isinstance(raw, Mapping) else None
+            )
             if (
                 not isinstance(raw, Mapping)
                 or set(map(str, raw.keys()))
                 != {"schema", "version", "preferences"}
                 or raw.get("schema") != _STORAGE_SCHEMA
-                or raw.get("version") != _STORAGE_VERSION
-                or isinstance(raw.get("version"), bool)
-                or not isinstance(raw.get("preferences"), Mapping)
+                or isinstance(version, bool)
+                or not isinstance(version, int)
+                or version not in {_LEGACY_STORAGE_VERSION, _STORAGE_VERSION}
+                or not isinstance(preferences, Mapping)
             ):
                 raise UIPreferencesStoreError(
                     "Local UI preferences have an unsupported format"
                 )
-            return UIPreferences.from_mapping(raw["preferences"])
+            preference_fields = set(map(str, preferences.keys()))
+            if (
+                version == _LEGACY_STORAGE_VERSION
+                and preference_fields != _LEGACY_PREFERENCE_FIELDS
+            ) or (
+                version == _STORAGE_VERSION
+                and preference_fields != _PREFERENCE_FIELDS
+            ):
+                raise UIPreferencesStoreError(
+                    "Local UI preferences have an unsupported format"
+                )
+            return UIPreferences.from_mapping(preferences)
 
     def save(
         self, preferences: UIPreferences | Mapping[str, Any]
     ) -> UIPreferences:
         if isinstance(preferences, UIPreferences):
-            validated = preferences
+            validated = UIPreferences.from_mapping(preferences.to_dict())
         elif isinstance(preferences, Mapping):
             validated = UIPreferences.from_mapping(preferences)
         else:

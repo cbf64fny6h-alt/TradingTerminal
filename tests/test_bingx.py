@@ -5,6 +5,7 @@ import json
 import unittest
 from decimal import Decimal
 from urllib.error import URLError
+from urllib.parse import parse_qs, urlsplit
 
 from trading_app.bingx import (
     TESTNET_BASE_URL,
@@ -189,6 +190,62 @@ class BingXSigningTests(unittest.TestCase):
         self.assertEqual(len(requests), 2)
         self.assertTrue(requests[0].startswith(TESTNET_BASE_URL))
         self.assertTrue(requests[1].startswith(TESTNET_FALLBACK_BASE_URL))
+
+    def test_signed_get_failover_uses_fresh_timestamp_and_signature(self) -> None:
+        requests = []
+        timestamps = iter((1_700_000_000_111, 1_700_000_010_222))
+
+        def opener(request, *, timeout):
+            requests.append(request)
+            if request.full_url.startswith(TESTNET_BASE_URL):
+                raise URLError("primary timed out")
+            return _Response(
+                {
+                    "code": 0,
+                    "data": {
+                        "enableReading": True,
+                        "enableFutures": True,
+                    },
+                }
+            )
+
+        client = BingXClient(
+            "key",
+            "secret",
+            opener=opener,
+            clock_ms=lambda: next(timestamps),
+        )
+
+        result = client.validate_credentials()
+
+        self.assertTrue(result["enableReading"])
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[0].full_url.startswith(TESTNET_BASE_URL))
+        self.assertTrue(
+            requests[1].full_url.startswith(TESTNET_FALLBACK_BASE_URL)
+        )
+        parsed_queries = [
+            parse_qs(urlsplit(request.full_url).query) for request in requests
+        ]
+        self.assertEqual(
+            [query["timestamp"] for query in parsed_queries],
+            [["1700000000111"], ["1700000010222"]],
+        )
+        for query in parsed_queries:
+            canonical = (
+                f"recvWindow={query['recvWindow'][0]}"
+                f"&timestamp={query['timestamp'][0]}"
+            )
+            expected_signature = hmac.new(
+                b"secret",
+                canonical.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            self.assertEqual(query["signature"], [expected_signature])
+        self.assertNotEqual(
+            parsed_queries[0]["signature"],
+            parsed_queries[1]["signature"],
+        )
 
     def test_income_history_maps_daily_loss_window(self) -> None:
         recorder = _Recorder(
@@ -633,6 +690,33 @@ class BingXSigningTests(unittest.TestCase):
 
         self.assertEqual(len(requests), 1)
         self.assertTrue(requests[0].startswith(TESTNET_BASE_URL))
+
+    def test_delete_network_failure_is_not_replayed_on_fallback(self) -> None:
+        requests = []
+
+        def opener(request, *, timeout):
+            requests.append(request)
+            raise URLError("delete response lost")
+
+        client = BingXClient(
+            "key",
+            "secret",
+            opener=opener,
+            clock_ms=lambda: 1_700_000_000_123,
+        )
+
+        with self.assertRaises(BingXNetworkError):
+            client.cancel_futures_order(
+                "BTCUSDT",
+                client_order_id="delete_no_replay",
+            )
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].get_method(), "DELETE")
+        self.assertTrue(requests[0].full_url.startswith(TESTNET_BASE_URL))
+        self.assertFalse(
+            requests[0].full_url.startswith(TESTNET_FALLBACK_BASE_URL)
+        )
 
     def test_mutation_responses_require_verifiable_identity_and_status(self) -> None:
         empty_client = BingXClient(
