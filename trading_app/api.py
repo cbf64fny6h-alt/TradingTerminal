@@ -148,7 +148,7 @@ def create_app(
 
     application = FastAPI(
         title="CryptET Local Terminal",
-        version="0.8.0",
+        version="0.8.1",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

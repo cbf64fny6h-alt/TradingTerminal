@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 
 
-class Release080UITests(unittest.TestCase):
+class Release081UITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.html = (WEB / "index.html").read_text(encoding="utf-8")
@@ -18,10 +18,11 @@ class Release080UITests(unittest.TestCase):
 
     def test_frontend_modules_load_before_the_application(self) -> None:
         expected_scripts = (
-            "/indicator_math.js?v=0.8.0",
-            "/workspace_layout.js?v=0.8.0",
-            "/candlestick_patterns.js?v=0.8.0",
-            "/app.js?v=0.8.0",
+            "/indicator_math.js?v=0.8.1",
+            "/workspace_layout.js?v=0.8.1",
+            "/candle_inspector.js?v=0.8.1",
+            "/candlestick_patterns.js?v=0.8.1",
+            "/app.js?v=0.8.1",
         )
         offsets = []
         for source in expected_scripts:
@@ -105,6 +106,13 @@ class Release080UITests(unittest.TestCase):
             self.html,
         )
         for fragment in (
+            'grid-template-areas:',
+            '"open high"',
+            '"close low"',
+            ".candle-ohlc .is-open { grid-area: open; }",
+            ".candle-ohlc .is-close { grid-area: close; }",
+            ".candle-ohlc .is-high { grid-area: high; }",
+            ".candle-ohlc .is-low { grid-area: low; }",
             ".candle-pattern-block:has(.candle-pattern-info:hover) .candle-pattern-help",
             ".candle-pattern-block:has(.candle-pattern-info:focus-visible) .candle-pattern-help",
             ".candle-inspector-heading span.is-positive",
@@ -117,6 +125,9 @@ class Release080UITests(unittest.TestCase):
     ) -> None:
         for fragment in (
             "function renderManualCandleInspector(",
+            "function positionManualCandleInspector(",
+            "function scheduleManualCandleInspectorSelection(",
+            "function scheduleManualCandleInspectorClose(",
             "function clearManualCandleInspector(",
             "const hasFollowingCandle =",
             "const awaitingFinalUpdate =",
@@ -125,12 +136,17 @@ class Release080UITests(unittest.TestCase):
             "Ожидается финализация",
             "Нет выраженной модели",
             "detectCandlestickPattern(",
-            "{ intervalMs: timeframeMilliseconds(state.manualTimeframe) }",
+            "tickSize: activePriceStep()",
+            "candleAnchorFromChart({",
+            "computeInspectorPlacement({",
+            "is-measuring-collapsed",
+            "manualCandleInspectorPointerInside",
+            "inspector?.addEventListener('pointerenter'",
+            "inspector?.addEventListener('focusin'",
             "canvas.dataset.plotTop",
             "canvas.dataset.plotBottom",
             "x < left || x > right || y < top || y > bottom",
             "viewportNode.addEventListener('pointerleave'",
-            "state.manualCandleInspectorIndex !== index",
             "if (screen !== 'manual') clearManualCandleInspector();",
             "event.key.toLowerCase() === 'i'",
             "event.shiftKey",
@@ -154,6 +170,10 @@ class Release080UITests(unittest.TestCase):
             (
                 "test_workspace_interactions.js",
                 "workspace interaction vectors: OK",
+            ),
+            (
+                "test_candle_inspector.js",
+                "candle inspector vectors: OK",
             ),
             (
                 "test_candlestick_patterns.js",

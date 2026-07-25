@@ -22,105 +22,105 @@
       name: 'Молот',
       direction: 'bullish',
       candles: 1,
-      description: 'Небольшое тело у верхней границы и длинная нижняя тень после снижения. Классически указывает на возможный бычий разворот, который требует подтверждения.'
+      description: 'После снижения продавцы уводили цену вниз, но покупатели вернули её к верхней части диапазона. Нижняя тень не короче двух тел; возможный разворот требует подтверждения.'
     }),
     'hanging-man': Object.freeze({
       id: 'hanging-man',
       name: 'Повешенный',
       direction: 'bearish',
       candles: 1,
-      description: 'Форма молота после роста: небольшое тело сверху и длинная нижняя тень. Предупреждает об ослаблении покупателей, но требует подтверждения.'
+      description: 'Та же форма, что у молота, но после роста: внутрисвечное падение показывает уязвимость покупателей, хотя цена восстановилась. Медвежье подтверждение обязательно.'
     }),
     'inverted-hammer': Object.freeze({
       id: 'inverted-hammer',
       name: 'Перевёрнутый молот',
       direction: 'bullish',
       candles: 1,
-      description: 'Небольшое тело у нижней границы и длинная верхняя тень после снижения. Возможный разворот вверх подтверждается только последующими свечами.'
+      description: 'После снижения покупатели заметно поднимали цену, но не удержали максимум. В непрерывном крипторынке вместо классического гэпа проверяется положение у локального минимума; нужно бычье подтверждение.'
     }),
     'shooting-star': Object.freeze({
       id: 'shooting-star',
       name: 'Падающая звезда',
       direction: 'bearish',
       candles: 1,
-      description: 'Небольшое тело внизу и длинная верхняя тень после роста. Показывает отбой от максимума и возможный медвежий разворот.'
+      description: 'После роста новый максимум был отвергнут, и цена вернулась к нижней части диапазона. В непрерывном крипторынке вместо классического гэпа проверяется положение у локального максимума.'
     }),
     'dragonfly-doji': Object.freeze({
       id: 'dragonfly-doji',
       name: 'Доджи-стрекоза',
       direction: 'neutral',
       candles: 1,
-      description: 'Открытие и закрытие почти совпадают у максимума, а нижняя тень очень длинная. Смысл зависит от предшествующего тренда и подтверждения.'
+      description: 'Открытие и закрытие почти совпадают у максимума относительно обычной волатильности, верхняя тень мала, нижняя выражена. Значение задают контекст и подтверждение.'
     }),
     'gravestone-doji': Object.freeze({
       id: 'gravestone-doji',
       name: 'Доджи-надгробие',
       direction: 'neutral',
       candles: 1,
-      description: 'Открытие и закрытие почти совпадают у минимума, а верхняя тень очень длинная. Часто отражает отбой от максимума, но контекст обязателен.'
+      description: 'Открытие и закрытие почти совпадают у минимума относительно обычной волатильности, нижняя тень мала, верхняя выражена. Контекст и подтверждение обязательны.'
     }),
     'long-legged-doji': Object.freeze({
       id: 'long-legged-doji',
       name: 'Длинноногий доджи',
       direction: 'neutral',
       candles: 1,
-      description: 'Почти равные открытие и закрытие при длинных тенях с обеих сторон. Показывает сильную внутрисвечную борьбу и неопределённость.'
+      description: 'Открытие и закрытие почти равны относительно недавней волатильности, а обе тени длинные. Это сильная внутрисвечная борьба и неопределённость.'
     }),
     'doji': Object.freeze({
       id: 'doji',
       name: 'Доджи',
       direction: 'neutral',
       candles: 1,
-      description: 'Цена открытия почти равна цене закрытия. Это признак равновесия или неопределённости, а не самостоятельный сигнал на вход.'
+      description: 'Разница открытия и закрытия мала относительно среднего диапазона предыдущих свечей. Это потеря направленного импульса, а не самостоятельный сигнал.'
     }),
     'bullish-marubozu': Object.freeze({
       id: 'bullish-marubozu',
       name: 'Бычий марубозу',
       direction: 'bullish',
       candles: 1,
-      description: 'Большое растущее тело почти без теней. Покупатели контролировали движение практически на всём диапазоне свечи.'
+      description: 'Растущее тело длиннее среднего недавнего тела, а обе тени очень короткие. Покупатели контролировали почти весь период; продолжение зависит от контекста.'
     }),
     'bearish-marubozu': Object.freeze({
       id: 'bearish-marubozu',
       name: 'Медвежий марубозу',
       direction: 'bearish',
       candles: 1,
-      description: 'Большое падающее тело почти без теней. Продавцы контролировали движение практически на всём диапазоне свечи.'
+      description: 'Падающее тело длиннее среднего недавнего тела, а обе тени очень короткие. Продавцы контролировали почти весь период; продолжение зависит от контекста.'
     }),
     'spinning-top': Object.freeze({
       id: 'spinning-top',
       name: 'Волчок',
       direction: 'neutral',
       candles: 1,
-      description: 'Небольшое тело и заметные тени с обеих сторон. Отражает неопределённость и ослабление направленного импульса.'
+      description: 'Тело короче среднего недавнего тела; длина теней может различаться. Малое изменение между открытием и закрытием показывает неопределённость и ослабление импульса.'
     }),
     'bullish-engulfing': Object.freeze({
       id: 'bullish-engulfing',
       name: 'Бычье поглощение',
       direction: 'bullish',
       candles: 2,
-      description: 'После снижения растущее тело полностью перекрывает предыдущее падающее тело. Это возможная разворотная модель, требующая подтверждения.'
+      description: 'После снижения растущее реальное тело полностью перекрывает предыдущее падающее тело; тени не обязаны перекрываться. Покупатели перехватили краткосрочный контроль.'
     }),
     'bearish-engulfing': Object.freeze({
       id: 'bearish-engulfing',
       name: 'Медвежье поглощение',
       direction: 'bearish',
       candles: 2,
-      description: 'После роста падающее тело полностью перекрывает предыдущее растущее тело. Это возможная разворотная модель, требующая подтверждения.'
+      description: 'После роста падающее реальное тело полностью перекрывает предыдущее растущее тело; тени не обязаны перекрываться. Продавцы перехватили краткосрочный контроль.'
     }),
     'bullish-harami': Object.freeze({
       id: 'bullish-harami',
       name: 'Бычья харами',
       direction: 'bullish',
       candles: 2,
-      description: 'После снижения небольшое растущее тело располагается внутри предыдущего крупного падающего тела. Модель указывает на ослабление продавцов.'
+      description: 'После снижения малое тело любого цвета находится внутри предыдущего длинного падающего тела. Направленный импульс сжался, но разворот ещё не подтверждён.'
     }),
     'bearish-harami': Object.freeze({
       id: 'bearish-harami',
       name: 'Медвежья харами',
       direction: 'bearish',
       candles: 2,
-      description: 'После роста небольшое падающее тело располагается внутри предыдущего крупного растущего тела. Модель указывает на ослабление покупателей.'
+      description: 'После роста малое тело любого цвета находится внутри предыдущего длинного растущего тела. Направленный импульс сжался, но разворот ещё не подтверждён.'
     }),
     'bullish-harami-cross': Object.freeze({
       id: 'bullish-harami-cross',
@@ -141,14 +141,14 @@
       name: 'Три белых солдата',
       direction: 'bullish',
       candles: 3,
-      description: 'Три последовательные сильные растущие свечи после снижения, каждая закрывается выше предыдущей. Классическая бычья разворотная модель.'
+      description: 'После снижения три растущие свечи закрываются всё выше и около максимумов; открытия лежат внутри или рядом с предыдущими телами. Сокращение тел ослабляет модель.'
     }),
     'three-black-crows': Object.freeze({
       id: 'three-black-crows',
       name: 'Три чёрные вороны',
       direction: 'bearish',
       candles: 3,
-      description: 'Три последовательные сильные падающие свечи после роста, каждая закрывается ниже предыдущей. Классическая медвежья разворотная модель.'
+      description: 'После роста три падающие свечи закрываются всё ниже и около минимумов; открытия лежат внутри или рядом с предыдущими телами. Сокращение тел ослабляет модель.'
     })
   });
 
@@ -196,9 +196,74 @@
     };
   }
 
+  const ADAPTIVE_LOOKBACK = 10;
+  const NEAR_LOOKBACK = 5;
+  const EXTREME_SHADOW_RANGE_RATIO = .05;
+  const OPPOSITE_SHADOW_BODY_RATIO = .25;
+  const CLOSE_SHADOW_BODY_RATIO = .1;
+
+  function averageMetric(candles, start, end, selector) {
+    const sample = candles.slice(start, end).map(candleMetrics);
+    if (!sample.length) return null;
+    return sample.reduce((sum, candle) => sum + selector(candle), 0)
+      / sample.length;
+  }
+
+  function adaptiveCandleSettings(
+    candles,
+    index,
+    expectedIntervalMs = null
+  ) {
+    if (!Number.isInteger(index) || index < ADAPTIVE_LOOKBACK) return null;
+    const longStart = index - ADAPTIVE_LOOKBACK;
+    if (
+      !hasContinuousTimes(
+        candles,
+        longStart,
+        index,
+        expectedIntervalMs
+      )
+    ) return null;
+    const nearStart = index - NEAR_LOOKBACK;
+    const averageBody = averageMetric(
+      candles,
+      longStart,
+      index,
+      (candle) => candle.body
+    );
+    const averageRange = averageMetric(
+      candles,
+      longStart,
+      index,
+      (candle) => candle.range
+    );
+    const nearAverageRange = averageMetric(
+      candles,
+      nearStart,
+      index,
+      (candle) => candle.range
+    );
+    if (
+      !Number.isFinite(averageBody)
+      || !Number.isFinite(averageRange)
+      || !Number.isFinite(nearAverageRange)
+    ) return null;
+    return {
+      averageBody,
+      averageRange,
+      bodyDoji: averageRange * .1,
+      bodyLong: averageBody,
+      bodyShort: averageBody,
+      equal: nearAverageRange * .05,
+      far: nearAverageRange * .6,
+      near: nearAverageRange * .2,
+      shadowVeryShort: averageRange * .1
+    };
+  }
+
   function trendBefore(candles, exclusiveIndex, expectedIntervalMs = null) {
     const end = Math.max(0, Math.min(candles.length, exclusiveIndex));
-    const start = Math.max(0, end - 6);
+    const start = Math.max(0, end - 8);
     if (
       !hasContinuousTimes(
         candles,
@@ -208,31 +273,47 @@
       )
     ) return 'neutral';
     const sample = candles.slice(start, end).map(candleMetrics);
-    if (sample.length < 3) return 'neutral';
+    if (sample.length < 6) return 'neutral';
     const first = sample[0].close;
     const last = sample[sample.length - 1].close;
     const averageRange = sample.reduce(
       (sum, candle) => sum + candle.range,
       0
     ) / sample.length;
+    if (averageRange <= 0) return 'neutral';
     const netMove = last - first;
-    let risingSteps = 0;
-    let fallingSteps = 0;
-    for (let index = 1; index < sample.length; index += 1) {
-      if (sample[index].close > sample[index - 1].close) risingSteps += 1;
-      if (sample[index].close < sample[index - 1].close) fallingSteps += 1;
-    }
-    const threshold = Math.max(averageRange * .65, Math.abs(first) * 1e-8);
-    const requiredDirectionalSteps = Math.ceil((sample.length - 1) * .67);
+    const midpoint = (sample.length - 1) / 2;
+    const denominator = sample.reduce(
+      (sum, _, index) => sum + ((index - midpoint) ** 2),
+      0
+    );
+    const meanClose = sample.reduce(
+      (sum, candle) => sum + candle.close,
+      0
+    ) / sample.length;
+    const slope = sample.reduce(
+      (sum, candle, index) => (
+        sum + (index - midpoint) * (candle.close - meanClose)
+      ),
+      0
+    ) / Math.max(Number.EPSILON, denominator);
+    const path = sample.slice(1).reduce(
+      (sum, candle, index) => (
+        sum + Math.abs(candle.close - sample[index].close)
+      ),
+      0
+    );
+    const normalizedMove = slope * (sample.length - 1) / averageRange;
+    const efficiency = path > 0 ? Math.abs(netMove) / path : 0;
     if (
-      netMove >= threshold
-      && risingSteps >= requiredDirectionalSteps
-      && risingSteps > fallingSteps
+      normalizedMove >= .75
+      && netMove >= averageRange * .75
+      && efficiency >= .35
     ) return 'up';
     if (
-      netMove <= -threshold
-      && fallingSteps >= requiredDirectionalSteps
-      && fallingSteps > risingSteps
+      normalizedMove <= -.75
+      && netMove <= -averageRange * .75
+      && efficiency >= .35
     ) return 'down';
     return 'neutral';
   }
@@ -268,11 +349,39 @@
     };
   }
 
+  function machineTolerance(candles, index) {
+    const start = Math.max(0, index - ADAPTIVE_LOOKBACK);
+    const scale = candles.slice(start, index + 1).reduce(
+      (maximum, candle) => Math.max(
+        maximum,
+        Math.abs(Number(candle?.open) || 0),
+        Math.abs(Number(candle?.high) || 0),
+        Math.abs(Number(candle?.low) || 0),
+        Math.abs(Number(candle?.close) || 0)
+      ),
+      1
+    );
+    return Number.EPSILON * 16 * scale;
+  }
+
+  function comparisonTolerance(candles, index, tickSize = null) {
+    const suppliedTick = Number(tickSize);
+    const tickTolerance = Number.isFinite(suppliedTick) && suppliedTick > 0
+      ? suppliedTick / 2
+      : 0;
+    return Math.max(tickTolerance, machineTolerance(candles, index));
+  }
+
   function pattern(id) {
     return CATALOG[id] || null;
   }
 
-  function detectThreeCandlePattern(candles, index, expectedIntervalMs) {
+  function detectThreeCandlePattern(
+    candles,
+    index,
+    expectedIntervalMs,
+    tickSize
+  ) {
     if (index < 2) return null;
     if (
       !hasContinuousTimes(
@@ -286,39 +395,68 @@
     const second = candleMetrics(candles[index - 1]);
     const third = candleMetrics(candles[index]);
     const trend = trendBefore(candles, index - 2, expectedIntervalMs);
+    const settings = [
+      adaptiveCandleSettings(candles, index - 2, expectedIntervalMs),
+      adaptiveCandleSettings(candles, index - 1, expectedIntervalMs),
+      adaptiveCandleSettings(candles, index, expectedIntervalMs)
+    ];
+    if (settings.some((value) => !value)) return null;
+    const priceTolerance = comparisonTolerance(candles, index, tickSize);
+    const metricTolerance = machineTolerance(candles, index);
     const firstBounds = realBodyBounds(first);
     const secondBounds = realBodyBounds(second);
+    const bodiesDoNotStall = (
+      second.body + settings[0].far + metricTolerance >= first.body
+      && third.body + settings[1].far + metricTolerance >= second.body
+    );
+    const whiteOpenWithinOrNear = (open, bounds, near) => (
+      open >= bounds.bottom - priceTolerance
+      && open <= bounds.top + near + priceTolerance
+    );
+    const blackOpenWithinOrNear = (open, bounds, near) => (
+      open >= bounds.bottom - near - priceTolerance
+      && open <= bounds.top + priceTolerance
+    );
 
     const whiteSoldiers = trend === 'down'
-      && [first, second, third].every((item) => (
+      && [first, second, third].every((item, itemIndex) => (
         item.bullish
-        && item.bodyRatio >= .55
-        && item.upper <= Math.max(item.body * .45, item.range * .08)
+        && item.body + metricTolerance >= settings[itemIndex].bodyShort
+        && item.upper
+          < settings[itemIndex].shadowVeryShort - metricTolerance
+        && item.upper
+          <= item.body * CLOSE_SHADOW_BODY_RATIO + metricTolerance
       ))
-      && second.open > firstBounds.bottom
-      && second.open < firstBounds.top
-      && third.open > secondBounds.bottom
-      && third.open < secondBounds.top
+      && whiteOpenWithinOrNear(second.open, firstBounds, settings[0].near)
+      && whiteOpenWithinOrNear(third.open, secondBounds, settings[1].near)
       && second.close > first.close
-      && third.close > second.close;
+      && third.close > second.close
+      && bodiesDoNotStall;
     if (whiteSoldiers) return pattern('three-white-soldiers');
 
     const blackCrows = trend === 'up'
-      && [first, second, third].every((item) => (
+      && [first, second, third].every((item, itemIndex) => (
         item.bearish
-        && item.bodyRatio >= .55
-        && item.lower <= Math.max(item.body * .45, item.range * .08)
+        && item.body + metricTolerance >= settings[itemIndex].bodyShort
+        && item.lower
+          < settings[itemIndex].shadowVeryShort - metricTolerance
+        && item.lower
+          <= item.body * CLOSE_SHADOW_BODY_RATIO + metricTolerance
       ))
-      && second.open > firstBounds.bottom
-      && second.open < firstBounds.top
-      && third.open > secondBounds.bottom
-      && third.open < secondBounds.top
+      && blackOpenWithinOrNear(second.open, firstBounds, settings[0].near)
+      && blackOpenWithinOrNear(third.open, secondBounds, settings[1].near)
       && second.close < first.close
-      && third.close < second.close;
+      && third.close < second.close
+      && bodiesDoNotStall;
     return blackCrows ? pattern('three-black-crows') : null;
   }
 
-  function detectTwoCandlePattern(candles, index, expectedIntervalMs) {
+  function detectTwoCandlePattern(
+    candles,
+    index,
+    expectedIntervalMs,
+    tickSize
+  ) {
     if (index < 1) return null;
     if (
       !hasContinuousTimes(
@@ -333,54 +471,76 @@
     const trend = trendBefore(candles, index - 1, expectedIntervalMs);
     const previousBounds = realBodyBounds(previous);
     const currentBounds = realBodyBounds(current);
-    const priceScale = Math.max(
-      previous.range,
-      current.range,
-      Math.abs(previous.open),
-      Math.abs(previous.close),
-      Math.abs(current.open),
-      Math.abs(current.close),
-      Number.EPSILON
-    );
-    const tolerance = priceScale * 1e-9;
-    const engulfed = currentBounds.bottom <= previousBounds.bottom + tolerance
-      && currentBounds.top >= previousBounds.top - tolerance
-      && current.body >= previous.body * 1.05;
+    const priceTolerance = comparisonTolerance(candles, index, tickSize);
+    const metricTolerance = machineTolerance(candles, index);
+    const engulfed = currentBounds.bottom
+        <= previousBounds.bottom + priceTolerance
+      && currentBounds.top >= previousBounds.top - priceTolerance
+      && (
+        currentBounds.bottom < previousBounds.bottom - priceTolerance
+        || currentBounds.top > previousBounds.top + priceTolerance
+      );
 
     if (
       trend === 'down'
       && previous.bearish
       && current.bullish
-      && previous.bodyRatio >= .45
-      && current.bodyRatio >= .45
       && engulfed
     ) return pattern('bullish-engulfing');
     if (
       trend === 'up'
       && previous.bullish
       && current.bearish
-      && previous.bodyRatio >= .45
-      && current.bodyRatio >= .45
       && engulfed
     ) return pattern('bearish-engulfing');
 
-    const contained = currentBounds.bottom >= previousBounds.bottom - tolerance
-      && currentBounds.top <= previousBounds.top + tolerance
-      && previous.bodyRatio >= .5
-      && current.body <= previous.body * .55;
+    const previousSettings = adaptiveCandleSettings(
+      candles,
+      index - 1,
+      expectedIntervalMs
+    );
+    const currentSettings = adaptiveCandleSettings(
+      candles,
+      index,
+      expectedIntervalMs
+    );
+    if (!previousSettings || !currentSettings) return null;
+    const contained = currentBounds.bottom
+        >= previousBounds.bottom - priceTolerance
+      && currentBounds.top <= previousBounds.top + priceTolerance
+      && previous.body > previousSettings.bodyLong + metricTolerance
+      && current.body <= currentSettings.bodyShort + metricTolerance
+      && current.body < previous.body - metricTolerance;
     if (trend === 'down' && previous.bearish && contained) {
-      if (current.bodyRatio <= .08) return pattern('bullish-harami-cross');
-      if (current.bullish) return pattern('bullish-harami');
+      if (current.body <= currentSettings.bodyDoji + metricTolerance) {
+        return pattern('bullish-harami-cross');
+      }
+      return pattern('bullish-harami');
     }
     if (trend === 'up' && previous.bullish && contained) {
-      if (current.bodyRatio <= .08) return pattern('bearish-harami-cross');
-      if (current.bearish) return pattern('bearish-harami');
+      if (current.body <= currentSettings.bodyDoji + metricTolerance) {
+        return pattern('bearish-harami-cross');
+      }
+      return pattern('bearish-harami');
     }
     return null;
   }
 
-  function detectSingleCandlePattern(candles, index, expectedIntervalMs) {
+  function detectSingleCandlePattern(
+    candles,
+    index,
+    expectedIntervalMs,
+    tickSize
+  ) {
     const current = candleMetrics(candles[index]);
+    const settings = adaptiveCandleSettings(
+      candles,
+      index,
+      expectedIntervalMs
+    );
+    if (!settings) return null;
+    const priceTolerance = comparisonTolerance(candles, index, tickSize);
+    const metricTolerance = machineTolerance(candles, index);
     if (current.range <= 0) return pattern('doji');
     const trend = hasContinuousTimes(
       candles,
@@ -390,52 +550,84 @@
     )
       ? trendBefore(candles, index, expectedIntervalMs)
       : 'neutral';
-    const doji = current.bodyRatio <= .08;
+    const doji = current.body <= settings.bodyDoji + metricTolerance;
+    const adaptiveVeryShortUpper = current.upper
+      < settings.shadowVeryShort - metricTolerance;
+    const adaptiveVeryShortLower = current.lower
+      < settings.shadowVeryShort - metricTolerance;
+    const upperAtExtreme = adaptiveVeryShortUpper
+      && current.upper
+        <= current.range * EXTREME_SHADOW_RANGE_RATIO + metricTolerance;
+    const lowerAtExtreme = adaptiveVeryShortLower
+      && current.lower
+        <= current.range * EXTREME_SHADOW_RANGE_RATIO + metricTolerance;
+    const substantialShadow = settings.averageRange * .5;
+    const longLeg = settings.averageRange * .3;
 
-    if (doji && current.lowerRatio >= .65 && current.upperRatio <= .08) {
+    if (
+      doji
+      && upperAtExtreme
+      && current.lower >= Math.max(current.body * 2, substantialShadow)
+    ) {
       return pattern('dragonfly-doji');
     }
-    if (doji && current.upperRatio >= .65 && current.lowerRatio <= .08) {
+    if (
+      doji
+      && lowerAtExtreme
+      && current.upper >= Math.max(current.body * 2, substantialShadow)
+    ) {
       return pattern('gravestone-doji');
     }
-    if (doji && current.upperRatio >= .32 && current.lowerRatio >= .32) {
+    if (
+      doji
+      && current.upper >= Math.max(current.body, longLeg)
+      && current.lower >= Math.max(current.body, longLeg)
+    ) {
       return pattern('long-legged-doji');
     }
     if (doji) return pattern('doji');
 
     if (
-      current.bodyRatio >= .9
-      && current.upperRatio <= .05
-      && current.lowerRatio <= .05
+      current.body > settings.bodyLong + metricTolerance
+      && upperAtExtreme
+      && lowerAtExtreme
     ) {
       return pattern(current.bullish ? 'bullish-marubozu' : 'bearish-marubozu');
     }
 
-    const bodyAtTop = current.upperRatio <= .12;
-    const bodyAtBottom = current.lowerRatio <= .12;
-    const longLower = current.lower >= current.body * 2
-      && current.lowerRatio >= .55
-      && current.bodyRatio <= .35;
-    const longUpper = current.upper >= current.body * 2
-      && current.upperRatio >= .55
-      && current.bodyRatio <= .35;
-    if (bodyAtTop && longLower) {
-      if (trend === 'down') return pattern('hammer');
-      if (trend === 'up') return pattern('hanging-man');
+    const previous = index > 0 ? candleMetrics(candles[index - 1]) : null;
+    const previousSettings = index > 0
+      ? adaptiveCandleSettings(
+        candles,
+        index - 1,
+        expectedIntervalMs
+      )
+      : null;
+    const shortBody = current.body < settings.bodyShort - metricTolerance;
+    const longLower = current.lower + metricTolerance >= current.body * 2;
+    const longUpper = current.upper + metricTolerance >= current.body * 2;
+    const littleUpper = adaptiveVeryShortUpper
+      && current.upper
+        <= current.body * OPPOSITE_SHADOW_BODY_RATIO + metricTolerance;
+    const littleLower = adaptiveVeryShortLower
+      && current.lower
+        <= current.body * OPPOSITE_SHADOW_BODY_RATIO + metricTolerance;
+    const bodyBottom = Math.min(current.open, current.close);
+    const bodyTop = Math.max(current.open, current.close);
+    const nearPriorLow = previous && previousSettings
+      && bodyBottom <= previous.low + previousSettings.near + priceTolerance;
+    const nearPriorHigh = previous && previousSettings
+      && bodyTop >= previous.high - previousSettings.near - priceTolerance;
+    if (shortBody && littleUpper && longLower) {
+      if (trend === 'down' && nearPriorLow) return pattern('hammer');
+      if (trend === 'up' && nearPriorHigh) return pattern('hanging-man');
     }
-    if (bodyAtBottom && longUpper) {
-      if (trend === 'down') return pattern('inverted-hammer');
-      if (trend === 'up') return pattern('shooting-star');
+    if (shortBody && littleLower && longUpper) {
+      if (trend === 'down' && nearPriorLow) return pattern('inverted-hammer');
+      if (trend === 'up' && nearPriorHigh) return pattern('shooting-star');
     }
 
-    if (
-      current.bodyRatio >= .08
-      && current.bodyRatio <= .32
-      && current.upperRatio >= .2
-      && current.lowerRatio >= .2
-      && current.upper >= current.body * .75
-      && current.lower >= current.body * .75
-    ) return pattern('spinning-top');
+    if (shortBody) return pattern('spinning-top');
 
     return null;
   }
@@ -460,10 +652,14 @@
       && expectedIntervalMs > 0
       ? expectedIntervalMs
       : null;
+    const suppliedTickSize = Number(options?.tickSize);
+    const tickSize = Number.isFinite(suppliedTickSize) && suppliedTickSize > 0
+      ? suppliedTickSize
+      : null;
     normalizedCandle(candles[index]);
-    return detectThreeCandlePattern(candles, index, interval)
-      || detectTwoCandlePattern(candles, index, interval)
-      || detectSingleCandlePattern(candles, index, interval);
+    return detectThreeCandlePattern(candles, index, interval, tickSize)
+      || detectTwoCandlePattern(candles, index, interval, tickSize)
+      || detectSingleCandlePattern(candles, index, interval, tickSize);
   }
 
   function candleChangePercent(value) {
@@ -473,7 +669,9 @@
   }
 
   return {
+    ADAPTIVE_LOOKBACK,
     CATALOG,
+    adaptiveCandleSettings,
     candleChangePercent,
     candleMetrics,
     detectCandlestickPattern,

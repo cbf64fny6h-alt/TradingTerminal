@@ -101,6 +101,10 @@
     activeIndicators: new Set(),
     chartPointerIndex: null,
     manualCandleInspectorIndex: null,
+    manualCandleInspectorPointerInside: false,
+    manualCandleInspectorSelectTimer: null,
+    manualCandleInspectorCloseTimer: null,
+    manualCandleInspectorPendingIndex: null,
     manualLayout: { columnPercent: 64, rowPercent: 66 },
     manualViewport: { visibleCount: 100, offsetFromLatest: 0, followLive: true },
     copyViewport: { visibleCount: 100, offsetFromLatest: 0, followLive: true },
@@ -2889,6 +2893,14 @@
     throw new Error('Модуль анализа свечных моделей не загружен');
   }
   const { candleChangePercent, detectCandlestickPattern } = candlestickPatterns;
+  const candleInspectorMath = globalThis.CryptETCandleInspector;
+  if (!candleInspectorMath) {
+    throw new Error('Модуль позиционирования карточки свечи не загружен');
+  }
+  const {
+    candleAnchorFromChart,
+    computeInspectorPlacement
+  } = candleInspectorMath;
 
   function drawSeries(
     ctx,
@@ -3354,25 +3366,175 @@
     }).format(number);
   }
 
+  function cancelManualCandleInspectorTimer(name) {
+    const timer = state[name];
+    if (timer !== null) window.clearTimeout(timer);
+    state[name] = null;
+  }
+
+  function cancelManualCandleInspectorTimers() {
+    cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+    cancelManualCandleInspectorTimer('manualCandleInspectorCloseTimer');
+    state.manualCandleInspectorPendingIndex = null;
+  }
+
+  function manualCandleInspectorIsEngaged() {
+    const inspector = $('manualCandleInspector');
+    return Boolean(
+      state.manualCandleInspectorPointerInside
+      || inspector?.matches?.(':hover')
+      || inspector?.contains(document.activeElement)
+    );
+  }
+
   function clearManualCandleInspector({ redraw = false } = {}) {
+    cancelManualCandleInspectorTimers();
     const hadPointer = Number.isInteger(state.chartPointerIndex);
     state.chartPointerIndex = null;
     state.manualCandleInspectorIndex = null;
+    state.manualCandleInspectorPointerInside = false;
     const inspector = $('manualCandleInspector');
-    if (inspector) inspector.hidden = true;
+    if (inspector) {
+      inspector.hidden = true;
+      inspector.removeAttribute('data-candle-index');
+    }
     setText('manualChartHint', defaultManualChartHint());
     if (redraw && hadPointer) redrawManualChart();
   }
 
-  function renderManualCandleInspector(index, pointerX = null) {
+  function positionManualCandleInspector(index) {
+    const inspector = $('manualCandleInspector');
+    const canvas = $('manualChart');
+    const viewport = $('manualChartViewport');
+    const candle = state.manualCandles[index];
+    if (!inspector || !canvas || !viewport || !candle) return false;
+
+    const candleStart = Number(canvas.dataset.candleStart || 0);
+    const candleCount = Number(canvas.dataset.candleCount || 0);
+    if (
+      !Number.isInteger(candleStart)
+      || !Number.isInteger(candleCount)
+      || candleCount < 1
+      || index < candleStart
+      || index >= candleStart + candleCount
+    ) return false;
+
+    const canvasRect = canvas.getBoundingClientRect();
+    const viewportRect = viewport.getBoundingClientRect();
+    const offsetX = canvasRect.left - viewportRect.left;
+    const offsetY = canvasRect.top - viewportRect.top;
+    const anchor = candleAnchorFromChart({
+      candleCount,
+      candleIndex: index,
+      candleStart,
+      close: candle.close,
+      open: candle.open,
+      plotBottom: offsetY + Number(canvas.dataset.plotBottom || canvasRect.height - 23),
+      plotLeft: offsetX + Number(canvas.dataset.plotLeft || 10),
+      plotRight: offsetX + Number(canvas.dataset.plotRight || canvasRect.width - 63),
+      plotTop: offsetY + Number(canvas.dataset.plotTop || 13),
+      priceMaximum: Number(canvas.dataset.priceMaximum),
+      priceMinimum: Number(canvas.dataset.priceMinimum)
+    });
+
+    inspector.hidden = false;
+    inspector.style.visibility = 'hidden';
+    inspector.style.setProperty('--candle-inspector-max-height', '10000px');
+    inspector.classList.add('is-measuring-collapsed');
+    const containerHeight = viewport.clientHeight || viewportRect.height;
+    const placement = computeInspectorPlacement({
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+      candleWidth: anchor.candleWidth,
+      cardHeight: inspector.offsetHeight || 180,
+      cardWidth: inspector.offsetWidth || 286,
+      containerHeight,
+      containerWidth: viewport.clientWidth || viewportRect.width,
+      gap: 7,
+      margin: 8
+    });
+    inspector.classList.remove('is-measuring-collapsed');
+    inspector.classList.toggle('is-anchor-right', placement.side === 'right');
+    inspector.classList.toggle('is-anchor-left', placement.side === 'left');
+    inspector.classList.toggle(
+      'is-overlapping-anchor',
+      placement.overlapsAnchor
+    );
+    inspector.style.left = `${placement.left}px`;
+    inspector.style.right = 'auto';
+    inspector.style.top = `${placement.top}px`;
+    inspector.style.setProperty(
+      '--candle-inspector-bridge',
+      `${placement.bridgeWidth}px`
+    );
+    inspector.style.setProperty(
+      '--candle-inspector-caret-y',
+      `${placement.caretY}px`
+    );
+    inspector.style.setProperty(
+      '--candle-inspector-max-height',
+      `${Math.max(1, containerHeight - placement.top - 8)}px`
+    );
+    inspector.style.removeProperty('visibility');
+    inspector.dataset.candleIndex = String(index);
+    return true;
+  }
+
+  function selectManualCandleInspector(index) {
+    cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+    state.manualCandleInspectorPendingIndex = null;
+    if (!Number.isInteger(index) || !state.manualCandles[index]) return;
+    state.chartPointerIndex = index;
+    redrawManualChart();
+  }
+
+  function scheduleManualCandleInspectorSelection(index) {
+    cancelManualCandleInspectorTimer('manualCandleInspectorCloseTimer');
+    if (!Number.isInteger(state.chartPointerIndex)) {
+      selectManualCandleInspector(index);
+      return;
+    }
+    if (state.chartPointerIndex === index) {
+      cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+      state.manualCandleInspectorPendingIndex = null;
+      return;
+    }
+    if (manualCandleInspectorIsEngaged()) return;
+    if (
+      state.manualCandleInspectorPendingIndex === index
+      && state.manualCandleInspectorSelectTimer !== null
+    ) return;
+    cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+    state.manualCandleInspectorPendingIndex = index;
+    state.manualCandleInspectorSelectTimer = window.setTimeout(() => {
+      state.manualCandleInspectorSelectTimer = null;
+      const pendingIndex = state.manualCandleInspectorPendingIndex;
+      state.manualCandleInspectorPendingIndex = null;
+      if (manualCandleInspectorIsEngaged()) return;
+      selectManualCandleInspector(pendingIndex);
+    }, 90);
+  }
+
+  function scheduleManualCandleInspectorClose() {
+    cancelManualCandleInspectorTimer('manualCandleInspectorSelectTimer');
+    state.manualCandleInspectorPendingIndex = null;
+    if (manualCandleInspectorIsEngaged()) return;
+    cancelManualCandleInspectorTimer('manualCandleInspectorCloseTimer');
+    state.manualCandleInspectorCloseTimer = window.setTimeout(() => {
+      state.manualCandleInspectorCloseTimer = null;
+      if (!manualCandleInspectorIsEngaged()) {
+        clearManualCandleInspector({ redraw: true });
+      }
+    }, 180);
+  }
+
+  function renderManualCandleInspector(index) {
     const candle = state.manualCandles[index];
     const inspector = $('manualCandleInspector');
     if (!candle || !inspector) {
       clearManualCandleInspector();
       return;
     }
-    const selectionChanged = state.manualCandleInspectorIndex !== index;
-
     const derivedCloseTime = candle.time
       + timeframeMilliseconds(state.manualTimeframe)
       - 1;
@@ -3391,7 +3553,10 @@
         detected = detectCandlestickPattern(
           state.manualCandles,
           index,
-          { intervalMs: timeframeMilliseconds(state.manualTimeframe) }
+          {
+            intervalMs: timeframeMilliseconds(state.manualTimeframe),
+            tickSize: activePriceStep()
+          }
         );
       } catch (_) {
         detected = null;
@@ -3456,20 +3621,11 @@
       infoNode.setAttribute('aria-label', `Что означает модель «${patternName}»`);
     }
 
-    if (Number.isFinite(pointerX) && selectionChanged) {
-      const left = Number($('manualChart')?.dataset.plotLeft || 10);
-      const right = Number($('manualChart')?.dataset.plotRight || 0);
-      const placeLeft = pointerX > left + ((right - left) / 2);
-      inspector.classList.toggle('is-left', placeLeft);
-      inspector.classList.toggle('is-right', !placeLeft);
-    } else if (
-      !inspector.classList.contains('is-left')
-      && !inspector.classList.contains('is-right')
-    ) {
-      inspector.classList.add('is-right');
-    }
     inspector.hidden = false;
     state.manualCandleInspectorIndex = index;
+    if (!positionManualCandleInspector(index)) {
+      clearManualCandleInspector();
+    }
   }
 
   function redrawManualChart() {
@@ -5071,7 +5227,7 @@
       const y = event.clientY - rect.top;
       if (x < left || x > right || y < top || y > bottom) {
         if (Number.isInteger(state.chartPointerIndex)) {
-          clearManualCandleInspector({ redraw: true });
+          scheduleManualCandleInspectorClose();
         }
         return;
       }
@@ -5080,11 +5236,7 @@
         Math.floor(((x - left) / Math.max(1, right - left)) * count)
       ));
       const nextIndex = sourceStart + localIndex;
-      const changed = state.chartPointerIndex !== nextIndex;
-      state.chartPointerIndex = nextIndex;
-      renderManualCandleInspector(nextIndex, x);
-      if (!changed) return;
-      redrawManualChart();
+      scheduleManualCandleInspectorSelection(nextIndex);
     });
 
     const finishDrag = (event) => {
@@ -5105,8 +5257,26 @@
     canvas.addEventListener('lostpointercapture', finishDrag);
     viewportNode.addEventListener('pointerleave', () => {
       if (state.chartDrag?.kind === kind || kind !== 'manual') return;
-      clearManualCandleInspector({ redraw: true });
+      scheduleManualCandleInspectorClose();
     });
+    if (kind === 'manual') {
+      const inspector = $('manualCandleInspector');
+      inspector?.addEventListener('pointerenter', () => {
+        state.manualCandleInspectorPointerInside = true;
+        cancelManualCandleInspectorTimers();
+      });
+      inspector?.addEventListener('pointerleave', () => {
+        state.manualCandleInspectorPointerInside = false;
+        scheduleManualCandleInspectorClose();
+      });
+      inspector?.addEventListener('focusin', () => {
+        cancelManualCandleInspectorTimers();
+      });
+      inspector?.addEventListener('focusout', (event) => {
+        if (inspector.contains(event.relatedTarget)) return;
+        scheduleManualCandleInspectorClose();
+      });
+    }
     viewportNode.addEventListener('keydown', (event) => {
       if (
         kind === 'manual'
