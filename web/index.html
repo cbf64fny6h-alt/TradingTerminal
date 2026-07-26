@@ -8,7 +8,7 @@
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
   <title>CryptET Trader — торговый терминал</title>
-  <link rel="stylesheet" href="/styles.css?v=0.8.1">
+  <link rel="stylesheet" href="/styles.css?v=0.9.0-build16">
 </head>
 <body>
   <a class="skip-link" href="#mainContent">К основному содержимому</a>
@@ -52,7 +52,7 @@
         <span class="safety-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5.1 3.4 9.8 8 11 4.6-1.2 8-5.9 8-11V5zm0 4a3 3 0 0 1 3 3v1h1v6H8v-6h1V9a3 3 0 0 1 3-3m0 2a1 1 0 0 0-1 1v1h2V9a1 1 0 0 0-1-1"/></svg></span>
         <div><strong>Ключи хранятся локально</strong><p>Никогда не включайте вывод средств для API-ключа.</p></div>
       </div>
-      <div class="sidebar-footer"><span>v0.8.1</span><span class="local-dot"></span><span>локально</span></div>
+      <div class="sidebar-footer"><span>v0.9.0</span><span class="local-dot"></span><span>локально</span></div>
     </aside>
 
     <main class="main" id="mainContent">
@@ -405,45 +405,71 @@
         </section>
 
         <section class="app-screen" id="copyScreen" data-app-screen="copy" aria-labelledby="copyScreenTitle" hidden>
-          <div class="screen-heading compact-screen-heading"><div><p class="eyebrow">CryptET Premium</p><h2 id="copyScreenTitle">Сигнальная торговля</h2><p>Выбор монет и все параметры копирования находятся на одном экране.</p></div><span class="poll-state"><i></i><span id="copyPollState">Мониторинг каждые 15 сек</span></span></div>
-          <div class="copy-control-layout">
-            <section class="copy-selector terminal-panel" aria-label="Монеты CryptET">
-              <div class="copy-selector-heading"><div><span class="terminal-kicker">Монеты</span><strong>Копировать следующий сигнал</strong><p>Зелёная обводка означает, что монета поставлена на контроль.</p></div></div>
-              <div class="copy-master-row">
-                <button class="button primary compact copy-master-button" id="copyMasterButton" type="button">Запустить копирование</button>
-                <button class="button ghost compact" id="selectAllCopyCoins" type="button">Включить все</button>
-                <button class="button text-danger compact" id="disableAllCopyCoins" type="button">Отключить</button>
+          <div class="screen-heading compact-screen-heading"><div><p class="eyebrow">CryptET Premium</p><h2 id="copyScreenTitle">Сигнальная торговля</h2><p>Общие параметры, выбор монет и исполнение сигналов собраны в одном рабочем пространстве.</p></div><span class="poll-state"><i></i><span id="copyPollState">Мониторинг каждые 15 сек</span></span></div>
+          <section class="copy-overview-panel terminal-panel" id="copyOverviewPanel" aria-labelledby="copyOverviewTitle">
+            <div class="copy-overview-heading">
+              <div><span class="terminal-kicker">Общие параметры</span><h3 id="copyOverviewTitle">Все сделки по сигналам</h3><p>Параметры применяются к выбранным монетам. Текущий сигнал при включении не копируется.</p></div>
+              <div class="copy-overview-status"><i aria-hidden="true"></i><span id="automationControlText">Копирование остановлено</span></div>
+            </div>
+            <div class="copy-overview-body">
+              <div class="copy-overview-fields">
+                <label class="field"><span>Глобальное плечо</span><div class="input-suffix"><input id="globalLeverage" type="number" min="1" max="100" step="1"><span>×</span></div></label>
+                <label class="field"><span>Номинал позиции</span><div class="input-suffix"><input id="globalOrderUsdt" type="number" min="1" step="0.01"><span>USDT</span></div><small>Полный номинал позиции, не маржа.</small></label>
+                <button class="button secondary compact" id="saveGlobalButton" type="button">Сохранить параметры</button>
               </div>
-              <div class="coin-selector-list" id="copyCoinSelector" role="list" aria-label="Монеты для копирования"></div>
+              <div class="copy-overview-actions" aria-label="Управление копированием">
+                <button class="button primary copy-master-button" id="copyMasterButton" type="button">Начать копирование</button>
+                <button class="button secondary" id="copyStopButton" type="button" disabled>Закончить копирование</button>
+                <button class="button ghost compact" id="selectAllCopyCoins" type="button">Включить все монеты</button>
+                <button class="button text-danger compact" id="disableAllCopyCoins" type="button">Отключить все монеты</button>
+                <button class="button danger-outline compact" id="copyKillSwitchButton" type="button">Аварийно остановить всё</button>
+              </div>
+            </div>
+            <div class="copy-master-note"><i aria-hidden="true"></i><span><strong id="copySafetyTitle">Защита от устаревшего сигнала.</strong> <span id="copySafetyText">Будут рассмотрены только сигналы, появившиеся после включения монеты.</span></span></div>
+          </section>
+
+          <div class="copy-trading-layout" id="copyTradingLayout">
+            <section class="copy-signal-board terminal-panel" aria-labelledby="copySignalBoardTitle">
+              <div class="copy-signal-board-heading">
+                <div><span class="terminal-kicker">CryptET Premium</span><h3 id="copySignalBoardTitle">Актуальные сигналы</h3><p>Карточки расположены сеткой 3 × 3. Нажмите на карточку, чтобы увидеть параметры исполнения.</p></div>
+                <div class="copy-signal-board-summary">
+                  <span id="copySignalCount">0 сигналов</span>
+                  <span id="copyArmedSummary">0 монет на контроле</span>
+                  <div class="copy-signal-pager" id="copySignalPager" aria-label="Страницы торговых пар" hidden>
+                    <button id="copySignalPagePrevious" type="button" aria-label="Предыдущие девять торговых пар">‹</button>
+                    <span id="copySignalPageLabel" aria-live="polite">1 / 1</span>
+                    <button id="copySignalPageNext" type="button" aria-label="Следующие девять торговых пар">›</button>
+                  </div>
+                </div>
+              </div>
+              <div class="copy-signal-grid" id="copySignalGrid" role="list" aria-busy="true"></div>
             </section>
 
-            <article class="card settings-card global-card copy-config-card">
-              <div class="card-title-row"><div><h3>Общие параметры</h3><p>Размер позиции по умолчанию для выбранных монет</p></div></div>
-              <div class="form-grid two-columns">
-                <label class="field"><span>Глобальное плечо</span><div class="input-suffix"><input id="globalLeverage" type="number" min="1" max="100" step="1"><span>×</span></div></label>
-                <label class="field"><span>Номинал позиции</span><div class="input-suffix"><input id="globalOrderUsdt" type="number" min="1" step="0.01"><span>USDT</span></div><small>Полный notional, не размер маржи.</small></label>
+            <aside class="copy-activity-panel terminal-panel" id="copyActivityPanel" aria-labelledby="copyActivityTitle">
+              <div class="copy-activity-heading">
+                <div><span class="terminal-kicker">Исполнение сигналов</span><h3 id="copyActivityTitle">Сделки и заявки</h3></div>
+                <span id="copyActivityUpdated" aria-live="polite">Ожидание данных</span>
               </div>
-              <button class="button secondary full-button" id="saveGlobalButton" type="button">Сохранить общие параметры</button>
-            </article>
-
-            <article class="card settings-card risk-card copy-config-card">
-              <div class="card-title-row"><div><h3>Риск-менеджмент</h3><p>Проверяется перед каждым новым входом</p></div><span class="shield-badge"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5.1 3.4 9.8 8 11 4.6-1.2 8-5.9 8-11V5zm-1 14-4-4 1.4-1.4 2.6 2.6 4.6-4.6L17 10z"/></svg>Защита</span></div>
-              <div class="form-grid risk-compact-grid">
-                <label class="field"><span>Макс. позиция</span><div class="input-suffix"><input id="riskMaxPosition" type="number" min="1" step="0.01"><span>USDT</span></div></label>
-                <label class="field"><span>Общая экспозиция</span><div class="input-suffix"><input id="riskMaxExposure" type="number" min="1" step="0.01"><span>USDT</span></div></label>
-                <label class="field"><span>Убыток за UTC-сутки</span><div class="input-suffix"><input id="riskMaxDailyLoss" type="number" min="1" step="0.01"><span>USDT</span></div></label>
-                <label class="field"><span>Открытых позиций</span><div class="input-suffix"><input id="riskMaxOpenPositions" type="number" min="1" max="100" step="1"><span>шт.</span></div></label>
-                <label class="field"><span>Макс. плечо</span><div class="input-suffix"><input id="riskMaxLeverage" type="number" min="1" max="100" step="1"><span>×</span></div></label>
-                <label class="field"><span>Проскальзывание</span><div class="input-suffix"><input id="riskMaxSlippage" type="number" min="0" max="20" step="0.01"><span>%</span></div></label>
-                <label class="field"><span>Возраст сигнала</span><div class="input-suffix"><input id="riskMaxSignalAge" type="number" min="5" max="86400" step="1"><span>сек</span></div></label>
+              <div class="copy-activity-tabs" id="copyActivityTabs" role="tablist" aria-label="Состояние сигнальной торговли">
+                <button class="is-active" id="copyActivityPositionsTab" type="button" role="tab" aria-selected="true" aria-controls="copyActivityPositionsPanel" tabindex="0" data-copy-activity-tab="positions">Позиции <span id="copyActivityPositionsCount">0</span></button>
+                <button id="copyActivityOrdersTab" type="button" role="tab" aria-selected="false" aria-controls="copyActivityOrdersPanel" tabindex="-1" data-copy-activity-tab="orders">Заявки <span id="copyActivityOrdersCount">0</span></button>
+                <button id="copyActivityHistoryTab" type="button" role="tab" aria-selected="false" aria-controls="copyActivityHistoryPanel" tabindex="-1" data-copy-activity-tab="history">История <span id="copyActivityHistoryCount">0</span></button>
               </div>
-              <button class="button primary full-button" id="saveRiskButton" type="button">Сохранить риск-лимиты</button>
-            </article>
+              <section class="copy-activity-tabpanel" id="copyActivityPositionsPanel" role="tabpanel" aria-labelledby="copyActivityPositionsTab" data-copy-activity-panel="positions">
+                <div class="copy-activity-list" id="copyActivityPositionsList"><div class="copy-activity-empty">Открытых позиций по сигналам нет</div></div>
+              </section>
+              <section class="copy-activity-tabpanel" id="copyActivityOrdersPanel" role="tabpanel" aria-labelledby="copyActivityOrdersTab" data-copy-activity-panel="orders" hidden>
+                <div class="copy-activity-list" id="copyActivityOrdersList"><div class="copy-activity-empty">Открытых заявок по сигналам нет</div></div>
+              </section>
+              <section class="copy-activity-tabpanel" id="copyActivityHistoryPanel" role="tabpanel" aria-labelledby="copyActivityHistoryTab" data-copy-activity-panel="history" hidden>
+                <div class="copy-activity-list" id="copyActivityHistoryList"><div class="copy-activity-empty">Закрытых сделок по сигналам пока нет</div></div>
+              </section>
+            </aside>
           </div>
 
           <div class="copy-browser terminal-panel">
-            <div class="copy-browser-tabs-wrap"><button class="browser-scroll-button" id="copyTabsPrev" type="button" aria-label="Предыдущие вкладки">‹</button><div class="copy-browser-tabs" id="copyBrowserTabs" role="tablist" aria-label="Включённые монеты"></div><button class="browser-scroll-button" id="copyTabsNext" type="button" aria-label="Следующие вкладки">›</button></div>
-            <div class="copy-empty" id="copyEmptyState"><span class="copy-empty-icon">◎</span><h2>Выберите монету выше</h2><p>Терминал начнёт копировать только следующий новый сигнал. Текущая сделка не открывается задним числом.</p></div>
+            <div class="copy-browser-heading"><div><span class="terminal-kicker">Рынок и история</span><strong>Подробности выбранной монеты</strong></div><span>Выберите карточку сигнала</span></div>
+            <div class="copy-empty" id="copyEmptyState"><span class="copy-empty-icon">◎</span><h2>Выберите карточку сигнала</h2><p>График и история останутся доступны здесь, а параметры исполнения находятся на обороте карточки.</p></div>
             <div class="copy-detail" id="copyDetail" hidden>
               <div class="copy-detail-topline">
                 <div class="instrument-title">
@@ -468,12 +494,6 @@
             </div>
           </div>
 
-          <div class="copy-safety-strip"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5.1 3.4 9.8 8 11 4.6-1.2 8-5.9 8-11V5zm-1 14-4-4 1.4-1.4 2.6 2.6 4.6-4.6L17 10z"/></svg><div><strong id="copySafetyTitle">Защита от устаревшего сигнала</strong><span id="copySafetyText">Будут рассмотрены только сигналы, появившиеся после включения монеты.</span></div><button class="button danger-outline compact" id="copyKillSwitchButton" type="button">Остановить всё</button></div>
-
-          <div class="control-card" id="automationControlCard">
-            <div class="control-copy"><span class="control-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2h10v2h-1v3.1a7 7 0 1 1-8 0V4H7zm5 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10m-1 1h2v5h-2z"/></svg></span><div><h3>Автоторговля по сигналам</h3><p id="automationControlText">Выключена. Новые сигналы не открывают позиции.</p></div></div>
-            <div class="control-actions"><label class="switch-control" for="automationToggle"><span id="automationToggleLabel">Выкл</span><input id="automationToggle" type="checkbox" role="switch" aria-describedby="automationControlText"><span class="switch-track" aria-hidden="true"><span></span></span></label><button class="button danger-outline" id="killSwitchButton" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2h10l5 5v10l-5 5H7l-5-5V7zm4 5v7h2V7zm0 9v2h2v-2z"/></svg><span>Kill switch</span></button></div>
-          </div>
         </section>
 
         <section class="app-screen" id="settingsScreen" data-app-screen="settings" aria-labelledby="settingsTitle" hidden>
@@ -492,6 +512,19 @@
                 <label class="field"><span>Резервный интервал графика</span><select id="chartRefreshInterval"><option value="1000">Каждую секунду</option><option value="2000">Каждые 2 секунды</option><option value="5000">Каждые 5 секунд</option></select><small>Основной канал работает в реальном времени; этот интервал используется только при переподключении потока.</small></label>
               </div>
               <button class="button secondary full-button" id="saveTechnicalButton" type="button">Сохранить технические настройки</button>
+            </article>
+            <article class="card settings-card risk-card settings-risk-card">
+              <div class="card-title-row"><div><h3>Риск-менеджмент</h3><p>Проверяется перед каждым новым входом по сигналу</p></div><span class="shield-badge"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5.1 3.4 9.8 8 11 4.6-1.2 8-5.9 8-11V5zm-1 14-4-4 1.4-1.4 2.6 2.6 4.6-4.6L17 10z"/></svg>Защита</span></div>
+              <div class="form-grid risk-compact-grid">
+                <label class="field"><span>Макс. позиция</span><div class="input-suffix"><input id="riskMaxPosition" type="number" min="1" step="0.01"><span>USDT</span></div></label>
+                <label class="field"><span>Общая экспозиция</span><div class="input-suffix"><input id="riskMaxExposure" type="number" min="1" step="0.01"><span>USDT</span></div></label>
+                <label class="field"><span>Убыток за UTC-сутки</span><div class="input-suffix"><input id="riskMaxDailyLoss" type="number" min="1" step="0.01"><span>USDT</span></div></label>
+                <label class="field"><span>Открытых позиций</span><div class="input-suffix"><input id="riskMaxOpenPositions" type="number" min="1" max="100" step="1"><span>шт.</span></div></label>
+                <label class="field"><span>Макс. плечо</span><div class="input-suffix"><input id="riskMaxLeverage" type="number" min="1" max="100" step="1"><span>×</span></div></label>
+                <label class="field"><span>Проскальзывание</span><div class="input-suffix"><input id="riskMaxSlippage" type="number" min="0" max="20" step="0.01"><span>%</span></div></label>
+                <label class="field"><span>Возраст сигнала</span><div class="input-suffix"><input id="riskMaxSignalAge" type="number" min="5" max="86400" step="1"><span>сек</span></div></label>
+              </div>
+              <button class="button primary full-button" id="saveRiskButton" type="button">Сохранить риск-лимиты</button>
             </article>
           </div>
 
@@ -591,14 +624,31 @@
 
   <dialog class="dialog compact-dialog" id="deleteCredentialsDialog" aria-labelledby="deleteDialogTitle"><form method="dialog" id="deleteCredentialsForm"><div class="dialog-icon danger"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6zm3.5-8.5 1.4-1.4 1.1 1.1 1.1-1.1 1.4 1.4-1.1 1.1 1.1 1.1-1.4 1.4-1.1-1.1-1.1 1.1-1.4-1.4 1.1-1.1zM15.5 4l-1-1h-5l-1 1H5v2h14V4z"/></svg></div><h2 id="deleteDialogTitle">Удалить API-ключи?</h2><p>Биржа будет отключена. Автоторговля не сможет исполнять сигналы.</p><div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog="deleteCredentialsDialog">Отмена</button><button class="button danger" id="confirmDeleteCredentialsButton" type="submit">Удалить</button></div></form></dialog>
 
+  <dialog class="dialog compact-dialog" id="copyForceCloseDialog" aria-labelledby="copyForceCloseTitle">
+    <form method="dialog" id="copyForceCloseForm">
+      <div class="dialog-icon danger"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2h10l5 5v10l-5 5H7l-5-5V7zm4 5v7h2V7zm0 9v2h2v-2z"/></svg></div>
+      <h2 id="copyForceCloseTitle">Принудительно закрыть сделку?</h2>
+      <p id="copyForceCloseText">Терминал отменит связанную лимитную заявку или закроет только позицию этого сигнала.</p>
+      <div class="live-confirm-panel dialog-live-panel" id="copyForceCloseLivePanel" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 21h22L12 2zm12-3h-2v-2h2zm0-4h-2v-4h2z"/></svg>
+        <label class="field compact-field"><span>Для Live введите LIVE</span><input id="copyForceCloseConfirmation" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="LIVE"></label>
+      </div>
+      <div class="dialog-actions">
+        <button class="button secondary" type="button" data-close-dialog="copyForceCloseDialog">Отмена</button>
+        <button class="button danger" id="confirmCopyForceCloseButton" type="submit">Закрыть принудительно</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog class="dialog compact-dialog" id="automationLiveDialog" aria-labelledby="automationDialogTitle"><form method="dialog" id="automationLiveForm"><div class="dialog-icon danger"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 21h22L12 2zm12-3h-2v-2h2zm0-4h-2v-4h2z"/></svg></div><h2 id="automationDialogTitle">Запустить Live-автоторговлю?</h2><p>Новые сигналы будут отправлять реальные ордера в BingX в рамках риск-лимитов.</p><label class="field"><span>Для подтверждения введите LIVE</span><input id="automationLiveConfirmation" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="LIVE"></label><div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog="automationLiveDialog">Отмена</button><button class="button danger" id="confirmAutomationLiveButton" type="submit">Запустить Live</button></div></form></dialog>
 
   <template id="pairRowTemplate"><tr class="pair-row"><td><label class="table-switch"><input class="pair-enabled" type="checkbox" aria-label="Включить пару"><span aria-hidden="true"></span></label></td><td><input class="table-input pair-symbol" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Торговая пара" pattern="[A-Za-z0-9]{4,20}" required></td><td><div class="table-input-wrap"><input class="table-input pair-leverage" type="number" min="1" max="100" step="1" placeholder="Общее" aria-label="Плечо"><span>×</span></div></td><td><div class="table-input-wrap"><input class="table-input pair-order-usdt" type="number" min="1" step="0.01" placeholder="Общий" aria-label="Объём ордера"><span>USDT</span></div></td><td><button class="row-action remove-pair" type="button" aria-label="Удалить пару" title="Удалить"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6zm3-9h2v8H9zm4 0h2v8h-2zm2.5-6-1-1h-5l-1 1H5v2h14V4z"/></svg></button></td></tr></template>
 
-  <script src="/indicator_math.js?v=0.8.1" defer></script>
-  <script src="/workspace_layout.js?v=0.8.1" defer></script>
-  <script src="/candle_inspector.js?v=0.8.1" defer></script>
-  <script src="/candlestick_patterns.js?v=0.8.1" defer></script>
-  <script src="/app.js?v=0.8.1" defer></script>
+  <script src="/indicator_math.js?v=0.9.0-build16" defer></script>
+  <script src="/workspace_layout.js?v=0.9.0-build16" defer></script>
+  <script src="/candle_inspector.js?v=0.9.0-build16" defer></script>
+  <script src="/candlestick_patterns.js?v=0.9.0-build16" defer></script>
+  <script src="/signal_cards.js?v=0.9.0-build16" defer></script>
+  <script src="/app.js?v=0.9.0-build16" defer></script>
 </body>
 </html>

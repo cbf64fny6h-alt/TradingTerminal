@@ -368,7 +368,7 @@ class TerminalUpgradeTests(unittest.TestCase):
         self.assertEqual(stored["status"], "provider_executed")
         self.assertEqual(paper_order.status.value, "canceled")
 
-    def test_paper_settlement_only_mutates_resources_for_the_source_id(self) -> None:
+    def test_provider_cancelled_is_display_only_and_mutates_no_resource(self) -> None:
         service = self._service()
         copied = _signal("copied-source")
         copied_order = self.paper.submit_signal(
@@ -385,19 +385,24 @@ class TerminalUpgradeTests(unittest.TestCase):
             at=utc_now(),
         )
         self._record_submitted(copied, mode="paper")
-        stored = self.audit_store.list_signals_for_pair("BTCUSDT", 1)[0]
-
-        service._settle_copied_signal(
-            stored, service.get_config(), "cancelled"
+        lifecycle = SignalLifecycle(
+            source_id=copied.source_id,
+            source_url=copied.source_url,
+            state="cancelled",
+            pair=copied.pair,
+        )
+        service._monitor_provider_states(
+            _DiscoveryClient(lifecycle=lifecycle),
+            None,
+            service.get_config(),
         )
 
         orders = {item.id: item for item in self.paper.snapshot().orders}
-        self.assertEqual(orders[copied_order.id].status.value, "canceled")
+        self.assertEqual(orders[copied_order.id].status.value, "new")
         self.assertEqual(orders[unrelated_order.id].status.value, "new")
-        self.assertEqual(
-            self.audit_store.list_signals_for_pair("BTCUSDT", 1)[0]["status"],
-            "provider_cancelled",
-        )
+        stored = self.audit_store.list_signals_for_pair("BTCUSDT", 1)[0]
+        self.assertEqual(stored["status"], "submitted")
+        self.assertEqual(stored["provider_state"], "cancelled")
 
     def test_settlement_does_not_claim_an_unassociated_exchange_position(self) -> None:
         service = self._service(AppConfig(mode=TradingMode.TESTNET))

@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 
 
-class Release081UITests(unittest.TestCase):
+class Release090UITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.html = (WEB / "index.html").read_text(encoding="utf-8")
@@ -18,11 +18,12 @@ class Release081UITests(unittest.TestCase):
 
     def test_frontend_modules_load_before_the_application(self) -> None:
         expected_scripts = (
-            "/indicator_math.js?v=0.8.1",
-            "/workspace_layout.js?v=0.8.1",
-            "/candle_inspector.js?v=0.8.1",
-            "/candlestick_patterns.js?v=0.8.1",
-            "/app.js?v=0.8.1",
+            "/indicator_math.js?v=0.9.0-build16",
+            "/workspace_layout.js?v=0.9.0-build16",
+            "/candle_inspector.js?v=0.9.0-build16",
+            "/candlestick_patterns.js?v=0.9.0-build16",
+            "/signal_cards.js?v=0.9.0-build16",
+            "/app.js?v=0.9.0-build16",
         )
         offsets = []
         for source in expected_scripts:

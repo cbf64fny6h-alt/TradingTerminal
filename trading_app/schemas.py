@@ -278,6 +278,22 @@ class CopyArmInput(BaseModel):
         return self
 
 
+class ForceCloseSignalInput(ConfirmationInput):
+    """Terminate only resources durably linked to one copied signal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: str = Field(min_length=1, max_length=4096)
+
+    @field_validator("source_id")
+    @classmethod
+    def normalize_source_id(cls, value: str) -> str:
+        identifier = value.strip()
+        if not identifier or any(ord(character) < 32 for character in identifier):
+            raise ValueError("Некорректный идентификатор сигнала")
+        return identifier
+
+
 class ProfileInput(BaseModel):
     """Credential-free display profile.
 

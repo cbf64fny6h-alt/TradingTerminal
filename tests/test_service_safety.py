@@ -1,7 +1,7 @@
 import threading
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -65,11 +65,18 @@ class _FakeBingX:
         self.cancel_all_calls = []
         self.close_calls = []
         self.close_by_id_calls = []
+        self.remove_position_on_close_by_id = False
         self.cancel_response = {"success": [], "failed": []}
         self.spot_cancel_response = {"orders": []}
         self.create_error = None
         self.hedge_mode = False
         self.validation_callback = None
+        self.query_result = {
+            "status": "CANCELED",
+            "executedQty": "0",
+            "orderID": "90071992547409931",
+        }
+        self.fills = []
 
     def validate_credentials(self):
         if self.validation_callback is not None:
@@ -119,6 +126,14 @@ class _FakeBingX:
             raise self.create_error
         return {"orderID": "90071992547409931"}
 
+    def query_futures_order(
+        self, _symbol, *, order_id=None, client_order_id=None
+    ):
+        return dict(self.query_result)
+
+    def list_futures_fills(self, _symbol, **_kwargs):
+        return list(self.fills)
+
     def cancel_all_orders(self, symbol=None, *, market="futures", order_type=None):
         self.cancel_all_calls.append((symbol, market, order_type))
         return (
@@ -137,6 +152,12 @@ class _FakeBingX:
 
     def close_position_by_id(self, position_id):
         self.close_by_id_calls.append(position_id)
+        if self.remove_position_on_close_by_id:
+            self.positions = [
+                item
+                for item in self.positions
+                if str(item.get("positionId") or "") != str(position_id)
+            ]
         return {"positionId": position_id}
 
 
@@ -514,12 +535,18 @@ class TerminalServiceSafetyTests(unittest.TestCase):
             close_at=utc_now() - timedelta(minutes=1),
             source_id="live-deadline-during-source-failure",
         )
-        self.audit_store.add_signal(
-            due.source_id,
-            due.pair,
-            due.to_dict(),
-            status="submitted",
-        )
+        # The terminal owns a four-hour deadline from trusted receipt time;
+        # provider ``close_at`` is no longer the execution clock.
+        with patch("trading_app.storage.datetime", wraps=datetime) as clock:
+            clock.now.return_value = utc_now() - timedelta(
+                hours=4, minutes=1
+            )
+            self.audit_store.add_signal(
+                due.source_id,
+                due.pair,
+                due.to_dict(),
+                status="submitted",
+            )
         self.audit_store.update_signal_execution(
             due.source_id,
             execution_mode="live",
@@ -715,8 +742,9 @@ class TerminalServiceSafetyTests(unittest.TestCase):
         saved = service.update_config(AppConfig(mode=TradingMode.TESTNET))
 
         self.assertIs(saved.mode, TradingMode.TESTNET)
-        terminated = self.audit_store.list_signals_by_status("terminated")
-        self.assertEqual([item["source_id"] for item in terminated], [signal.source_id])
+        closed = self.audit_store.list_signals_by_status("closed")
+        self.assertEqual([item["source_id"] for item in closed], [signal.source_id])
+        self.assertEqual(closed[0]["closure_reason"], "operator")
 
     def test_paper_manual_spot_order_never_builds_bingx_client(self) -> None:
         service = self._service()
@@ -865,7 +893,7 @@ class TerminalServiceSafetyTests(unittest.TestCase):
         self.assertEqual(event["kind"], "kill_switch")
         self.assertEqual(event["details"]["cancelled"], 1)
         self.assertEqual(event["details"]["closed"], 1)
-        self.assertEqual(event["details"]["failed_operations"], 1)
+        self.assertEqual(event["details"]["failed_operations"], 2)
         self.assertTrue(service.status()["automation"]["kill_switch"])
 
     def test_deadline_uses_unbounded_history_and_exact_client_order_cancel(self) -> None:
@@ -882,9 +910,11 @@ class TerminalServiceSafetyTests(unittest.TestCase):
             close_at=now - timedelta(minutes=1),
             source_id="old-due-signal",
         )
-        self.audit_store.add_signal(
-            due.source_id, due.pair, due.to_dict(), status="submitted"
-        )
+        with patch("trading_app.storage.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now - timedelta(hours=4, minutes=1)
+            self.audit_store.add_signal(
+                due.source_id, due.pair, due.to_dict(), status="submitted"
+            )
         self.audit_store.update_signal_execution(
             due.source_id,
             reserved_notional="25",
@@ -923,6 +953,7 @@ class TerminalServiceSafetyTests(unittest.TestCase):
     def test_deadline_closes_only_persisted_position_id(self) -> None:
         service = self._service(AppConfig(mode=TradingMode.TESTNET))
         fake = _FakeBingX()
+        fake.remove_position_on_close_by_id = True
         fake.positions = [
             {
                 "positionId": "robot-position",
@@ -950,9 +981,11 @@ class TerminalServiceSafetyTests(unittest.TestCase):
             close_at=now - timedelta(minutes=1),
             source_id="position-deadline",
         )
-        self.audit_store.add_signal(
-            due.source_id, due.pair, due.to_dict(), status="submitted"
-        )
+        with patch("trading_app.storage.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now - timedelta(hours=4, minutes=1)
+            self.audit_store.add_signal(
+                due.source_id, due.pair, due.to_dict(), status="submitted"
+            )
         self.audit_store.update_signal_execution(
             due.source_id,
             execution_mode="testnet",
@@ -966,9 +999,69 @@ class TerminalServiceSafetyTests(unittest.TestCase):
         self.assertEqual(fake.close_by_id_calls, ["robot-position"])
         self.assertEqual(fake.close_calls, [])
         self.assertEqual(
+            [item["positionId"] for item in fake.positions],
+            ["unrelated-position"],
+        )
+        self.assertEqual(
             self.audit_store.list_signals_by_status("expired")[0]["source_id"],
             due.source_id,
         )
+
+    def test_deadline_remains_outstanding_until_bingx_confirms_position_gone(
+        self,
+    ) -> None:
+        service = self._service(AppConfig(mode=TradingMode.TESTNET))
+        fake = _FakeBingX()
+        fake.positions = [
+            {
+                "positionId": "still-open-position",
+                "symbol": "BTC-USDT",
+                "positionSide": "LONG",
+                "positionAmt": "1",
+                "availableAmt": "1",
+            }
+        ]
+        now = utc_now()
+        due = Signal(
+            pair="BTCUSDT",
+            side=Side.LONG,
+            entry=Decimal("100"),
+            tp=Decimal("110"),
+            sl=Decimal("90"),
+            valid_from=now - timedelta(minutes=2),
+            close_at=now - timedelta(minutes=1),
+            source_id="position-close-not-yet-confirmed",
+        )
+        with patch("trading_app.storage.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now - timedelta(hours=4, minutes=1)
+            self.audit_store.add_signal(
+                due.source_id, due.pair, due.to_dict(), status="submitted"
+            )
+        self.audit_store.update_signal_execution(
+            due.source_id,
+            execution_mode="testnet",
+            client_order_id="ct_still_open",
+            position_id="still-open-position",
+        )
+
+        with patch.object(service, "_exchange_client", return_value=fake):
+            service._enforce_deadlines(service.get_config())
+
+        self.assertEqual(fake.close_by_id_calls, ["still-open-position"])
+        self.assertEqual(
+            [item["positionId"] for item in fake.positions],
+            ["still-open-position"],
+        )
+        stored = self.audit_store.get_signal(due.source_id)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["status"], "submitted")
+        self.assertIsNone(stored.get("closure_reason"))
+        settlement_events = [
+            item
+            for item in self.audit_store.list_events()
+            if item["kind"] == "signal_settlement"
+        ]
+        self.assertEqual(len(settlement_events), 1)
 
     def test_deadline_never_mutates_cross_environment_or_unknown_record(self) -> None:
         service = self._service(AppConfig(mode=TradingMode.TESTNET))
