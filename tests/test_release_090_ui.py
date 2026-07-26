@@ -18,12 +18,12 @@ class Release090UITests(unittest.TestCase):
 
     def test_frontend_modules_load_before_the_application(self) -> None:
         expected_scripts = (
-            "/indicator_math.js?v=0.9.0-build15",
-            "/workspace_layout.js?v=0.9.0-build15",
-            "/candle_inspector.js?v=0.9.0-build15",
-            "/candlestick_patterns.js?v=0.9.0-build15",
-            "/signal_cards.js?v=0.9.0-build15",
-            "/app.js?v=0.9.0-build15",
+            "/indicator_math.js?v=0.9.0-build16",
+            "/workspace_layout.js?v=0.9.0-build16",
+            "/candle_inspector.js?v=0.9.0-build16",
+            "/candlestick_patterns.js?v=0.9.0-build16",
+            "/signal_cards.js?v=0.9.0-build16",
+            "/app.js?v=0.9.0-build16",
         )
         offsets = []
         for source in expected_scripts:

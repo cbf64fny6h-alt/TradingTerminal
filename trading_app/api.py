@@ -507,6 +507,14 @@ def create_app(
             )
         }
 
+    @application.get("/api/copy/activity")
+    async def copy_activity(limit: int = 100):
+        activity = await run_in_threadpool(terminal.copy_activity, limit)
+        return {
+            "server_time": terminal.status().get("server_time"),
+            **activity,
+        }
+
     @application.get("/api/copy/signal-cards")
     async def copy_signal_cards(limit: int = 100):
         status = terminal.status()

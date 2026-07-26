@@ -109,8 +109,8 @@ def _aware_datetime(value: Any) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def _event_time_iso(value: Any) -> str:
-    """Normalize exchange ISO/epoch timestamps for durable card output."""
+def _exact_event_time_iso(value: Any) -> str | None:
+    """Normalize an exchange timestamp without inventing a local fallback."""
 
     if value not in (None, "") and not isinstance(value, bool):
         try:
@@ -126,7 +126,74 @@ def _event_time_iso(value: Any) -> str:
         parsed = _aware_datetime(value)
         if parsed is not None:
             return parsed.isoformat()
-    return _now_iso()
+    return None
+
+
+def _first_exact_event_time(
+    item: Mapping[str, Any], *fields: str
+) -> str | None:
+    for field in fields:
+        normalized = _exact_event_time_iso(item.get(field))
+        if normalized is not None:
+            return normalized
+    return None
+
+
+def _exact_fill_times(
+    fills: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> list[str]:
+    return [
+        timestamp
+        for fill in fills
+        for timestamp in [
+            _first_exact_event_time(
+                fill,
+                "filledTime",
+                "fillTime",
+                "tradeTime",
+                "executedTime",
+                "execTime",
+                "time",
+            )
+        ]
+        if timestamp is not None
+    ]
+
+
+def _live_entry_execution_times(
+    order: Mapping[str, Any] | None,
+    fills: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+) -> tuple[str | None, str | None]:
+    """Return exact first-open and fully-filled timestamps for one entry.
+
+    Every candidate must come from the exact raw order or its exactly matched
+    fills.  Signal receipt and local reconciliation timestamps are
+    intentionally absent from this helper.
+    """
+
+    status = _normalized_order_status((order or {}).get("status"))
+    order_time = (
+        _first_exact_event_time(
+            order or {},
+            "filledTime",
+            "fillTime",
+            "tradeTime",
+            "executedTime",
+        )
+        if status in {"FILLED", "PARTIALLYFILLED"}
+        else None
+    )
+    fill_times = _exact_fill_times(fills)
+    opened_candidates = list(fill_times)
+    if order_time is not None:
+        opened_candidates.append(order_time)
+    opened_at = min(opened_candidates) if opened_candidates else None
+    entry_filled_at = None
+    if status == "FILLED":
+        entry_filled_at = (
+            max(fill_times) if fill_times else order_time
+        )
+    return opened_at, entry_filled_at
 
 
 def _futures_fills_window(
@@ -337,7 +404,12 @@ def _item_client_order_id(item: dict[str, Any]) -> str | None:
 
 
 def _result_order_id(result: dict[str, Any]) -> str | None:
-    value = result.get("orderID") or result.get("orderId") or result.get("id")
+    value = (
+        result.get("orderID")
+        or result.get("orderId")
+        or result.get("order_id")
+        or result.get("id")
+    )
     return None if value in (None, "") else str(value)
 
 
@@ -355,6 +427,31 @@ def _item_order_id(item: dict[str, Any]) -> str | None:
     # browser never receives an int64 that JavaScript could round.
     value = item.get("orderID") or item.get("orderId") or item.get("id")
     return None if value in (None, "") else str(value)
+
+
+def _matches_exact_order_ids(
+    item: dict[str, Any],
+    *,
+    exchange_order_id: str,
+    client_order_id: str,
+) -> bool:
+    """Fail closed when a resource contradicts any persisted exact ID."""
+
+    raw_order_id = _item_order_id(item)
+    raw_client_id = _item_client_order_id(item)
+    if exchange_order_id:
+        if raw_order_id != exchange_order_id:
+            return False
+        return not (
+            client_order_id
+            and raw_client_id
+            and raw_client_id.casefold() != client_order_id.casefold()
+        )
+    return bool(
+        client_order_id
+        and raw_client_id
+        and raw_client_id.casefold() == client_order_id.casefold()
+    )
 
 
 def _item_position_id(item: dict[str, Any]) -> str | None:
@@ -407,6 +504,41 @@ def _safe_resource_id(value: Any, label: str) -> str:
 
 def _normalized_order_status(value: Any) -> str:
     return re.sub(r"[^A-Z]", "", str(value or "").upper())
+
+
+def _activity_open_order_status(value: Any) -> str | None:
+    """Return a normalized status only for genuinely active entry orders."""
+
+    return {
+        "NEW": "new",
+        "OPEN": "open",
+        "PENDING": "pending",
+        "PENDINGNEW": "pending",
+        "WORKING": "working",
+        "PARTIALLYFILLED": "partially_filled",
+    }.get(_normalized_order_status(value))
+
+
+def _activity_position_side(item: Mapping[str, Any]) -> str | None:
+    raw = str(
+        item.get("positionSide")
+        or item.get("position_side")
+        or item.get("side")
+        or ""
+    ).strip().casefold()
+    if raw in {"long", "short"}:
+        return raw
+    amount = _first_decimal(
+        dict(item), "positionAmt", "availableAmt", "quantity"
+    )
+    if amount is None or amount == 0:
+        return None
+    return "long" if amount > 0 else "short"
+
+
+def _activity_order_side(item: Mapping[str, Any]) -> str | None:
+    raw = str(item.get("side") or "").strip().casefold()
+    return raw if raw in {"buy", "sell", "long", "short"} else None
 
 
 def _cancel_result_counts(result: Any) -> tuple[int, int]:
@@ -1224,6 +1356,369 @@ class TerminalService:
             raise TerminalServiceError("Некорректная торговая пара")
         return self.audit_store.list_signals_for_pair(pair, limit)
 
+    def copy_activity(self, limit: int = 100) -> dict[str, list[dict[str, Any]]]:
+        """Return exact, credential-free copy-trading execution activity.
+
+        This projection is deliberately read-only.  A signal is joined to an
+        exchange resource only through its persisted immutable identifiers;
+        symbol or side are never used as a fallback association.
+        """
+
+        if isinstance(limit, bool):
+            raise TerminalServiceError("Лимит активности должен быть от 1 до 500")
+        try:
+            safe_limit = int(limit)
+        except (TypeError, ValueError):
+            raise TerminalServiceError(
+                "Лимит активности должен быть от 1 до 500"
+            ) from None
+        if not 1 <= safe_limit <= 500:
+            raise TerminalServiceError("Лимит активности должен быть от 1 до 500")
+
+        config = self.get_config()
+        active_items = self.audit_store.list_active_execution_signals(
+            config.mode.value, 500
+        )
+        closed_items = self.audit_store.list_closed_position_signals(500)
+        items_by_source = {
+            str(item.get("source_id") or ""): item
+            for item in (*active_items, *closed_items)
+            if str(item.get("source_id") or "")
+        }
+        items = list(items_by_source.values())
+        if config.mode is TradingMode.PAPER:
+            snapshot = self.paper.snapshot()
+            raw_positions = [
+                position.to_dict() for position in snapshot.positions
+            ]
+            raw_orders = [order.to_dict() for order in snapshot.orders]
+        else:
+            with self._lock:
+                raw_positions = [
+                    _position_read_model(dict(position))
+                    for position in self._positions_cache
+                ]
+                raw_orders = [
+                    _order_read_model(dict(order), market="futures")
+                    for order in self._orders_cache
+                ]
+
+        position_claims: dict[tuple[str, str], int] = {}
+        exchange_order_claims: dict[tuple[str, str], int] = {}
+        client_order_claims: dict[tuple[str, str], int] = {}
+        for item in items:
+            mode = str(item.get("execution_mode") or "")
+            position_id = str(item.get("position_id") or "")
+            exchange_order_id = str(item.get("exchange_order_id") or "")
+            client_order_id = str(item.get("client_order_id") or "")
+            if mode and position_id:
+                key = (mode, position_id)
+                position_claims[key] = position_claims.get(key, 0) + 1
+            if mode and exchange_order_id:
+                key = (mode, exchange_order_id)
+                exchange_order_claims[key] = (
+                    exchange_order_claims.get(key, 0) + 1
+                )
+            if mode and client_order_id:
+                key = (mode, client_order_id.casefold())
+                client_order_claims[key] = (
+                    client_order_claims.get(key, 0) + 1
+                )
+
+        positions: list[dict[str, Any]] = []
+        orders: list[dict[str, Any]] = []
+        history: list[dict[str, Any]] = []
+        current_mode = config.mode.value
+
+        for item in items:
+            source_id = str(item.get("source_id") or "")
+            symbol = str(item.get("pair") or "")
+            execution_mode = str(item.get("execution_mode") or "")
+            position_id = str(item.get("position_id") or "")
+            exchange_order_id = str(item.get("exchange_order_id") or "")
+            client_order_id = str(item.get("client_order_id") or "")
+
+            position_claim_is_unique = bool(
+                position_id
+                and execution_mode
+                and position_claims.get((execution_mode, position_id)) == 1
+            )
+            if (
+                execution_mode == current_mode
+                and position_claim_is_unique
+            ):
+                position_matches = [
+                    candidate
+                    for candidate in raw_positions
+                    if _item_position_id(candidate) == position_id
+                    and (
+                        not _item_pair(candidate)
+                        or _item_pair(candidate) == symbol
+                    )
+                    and (
+                        config.mode is not TradingMode.PAPER
+                        or str(candidate.get("source_id") or "") == source_id
+                    )
+                ]
+                if len(position_matches) == 1:
+                    position = position_matches[0]
+                    raw_status = str(
+                        position.get("status")
+                        or position.get("state")
+                        or ""
+                    ).strip().casefold()
+                    is_open = (
+                        raw_status == "open"
+                        if config.mode is TradingMode.PAPER
+                        else _is_open_bingx_position(position)
+                    )
+                    if is_open:
+                        quantity = _first_decimal(
+                            position,
+                            "quantity",
+                            "positionAmt",
+                            "availableAmt",
+                        )
+                        positions.append(
+                            {
+                                "source_id": source_id,
+                                "position_id": position_id,
+                                "symbol": symbol,
+                                "side": _activity_position_side(position),
+                                "status": "open",
+                                "entry_price": _decimal_text(
+                                    _first_decimal(
+                                        position,
+                                        "entry_price",
+                                        "avgPrice",
+                                        "entryPrice",
+                                    )
+                                ),
+                                "current_price": _decimal_text(
+                                    _first_decimal(
+                                        position,
+                                        "current_price",
+                                        "markPrice",
+                                    )
+                                ),
+                                "quantity": _decimal_text(
+                                    None
+                                    if quantity is None
+                                    else abs(quantity)
+                                ),
+                                "leverage": (
+                                    None
+                                    if _optional_decimal(
+                                        position.get("leverage")
+                                    )
+                                    is None
+                                    else int(
+                                        _optional_decimal(
+                                            position.get("leverage")
+                                        )
+                                    )
+                                ),
+                                "margin_mode": (
+                                    position.get("margin_mode")
+                                    or position.get("marginType")
+                                    or item.get("margin_mode")
+                                ),
+                                "unrealized_pnl": _decimal_text(
+                                    _first_decimal(
+                                        position,
+                                        "unrealized_pnl",
+                                        "unrealizedProfit",
+                                        "unrealizedPnl",
+                                    )
+                                ),
+                                "opened_at": _exact_event_time_iso(
+                                    item.get("opened_at")
+                                ),
+                                "execution_mode": execution_mode,
+                                "can_force_close": bool(
+                                    not _signal_is_terminal(item)
+                                    and execution_mode == current_mode
+                                ),
+                            }
+                        )
+
+            order_ids_are_unique = bool(
+                execution_mode
+                and (exchange_order_id or client_order_id)
+                and (
+                    not exchange_order_id
+                    or exchange_order_claims.get(
+                        (execution_mode, exchange_order_id)
+                    )
+                    == 1
+                )
+                and (
+                    not client_order_id
+                    or client_order_claims.get(
+                        (execution_mode, client_order_id.casefold())
+                    )
+                    == 1
+                )
+            )
+            if (
+                execution_mode == current_mode
+                and order_ids_are_unique
+                and not _signal_is_terminal(item)
+            ):
+                order_matches = [
+                    candidate
+                    for candidate in raw_orders
+                    if _matches_exact_order_ids(
+                        candidate,
+                        exchange_order_id=exchange_order_id,
+                        client_order_id=client_order_id,
+                    )
+                    and (
+                        not _item_pair(candidate)
+                        or _item_pair(candidate) == symbol
+                    )
+                    and (
+                        config.mode is not TradingMode.PAPER
+                        or str(candidate.get("signal_id") or "") == source_id
+                    )
+                ]
+                if len(order_matches) == 1:
+                    order = order_matches[0]
+                    normalized_status = _activity_open_order_status(
+                        order.get("status") or order.get("state")
+                    )
+                    if normalized_status is not None:
+                        raw_order_id = _item_order_id(order)
+                        orders.append(
+                            {
+                                "source_id": source_id,
+                                "order_id": (
+                                    raw_order_id
+                                    or exchange_order_id
+                                    or client_order_id
+                                ),
+                                "client_order_id": client_order_id or None,
+                                "symbol": symbol,
+                                "side": _activity_order_side(order),
+                                "status": normalized_status,
+                                "price": _decimal_text(
+                                    _first_decimal(
+                                        order,
+                                        "price",
+                                        "avgPrice",
+                                        "stopPrice",
+                                    )
+                                ),
+                                "quantity": _decimal_text(
+                                    _first_decimal(
+                                        order,
+                                        "quantity",
+                                        "origQty",
+                                        "qty",
+                                        "size",
+                                    )
+                                ),
+                                "created_at": _first_exact_event_time(
+                                    order,
+                                    "created_at",
+                                    "createTime",
+                                    "createdTime",
+                                    "time",
+                                ),
+                                "updated_at": _first_exact_event_time(
+                                    order,
+                                    "updated_at",
+                                    "updateTime",
+                                    "updatedTime",
+                                ),
+                                "execution_mode": execution_mode,
+                                "can_force_close": True,
+                            }
+                        )
+
+            opened_at = _exact_event_time_iso(item.get("opened_at"))
+            entry_filled_at = _exact_event_time_iso(
+                item.get("entry_filled_at")
+            )
+            if opened_at is None:
+                opened_at = entry_filled_at
+            exit_filled_at = _exact_event_time_iso(
+                item.get("exit_filled_at")
+            )
+            closed_at = _exact_event_time_iso(item.get("closed_at"))
+            if (
+                position_claim_is_unique
+                and str(item.get("status") or "")
+                in TERMINAL_SIGNAL_STATUSES
+                and item.get("closure_reason")
+            ):
+                duration_end = (
+                    exit_filled_at
+                    if execution_mode != TradingMode.PAPER.value
+                    else exit_filled_at or closed_at
+                )
+                opened = _aware_datetime(opened_at)
+                closed = _aware_datetime(duration_end)
+                duration_seconds = (
+                    None
+                    if opened is None or closed is None or closed < opened
+                    else int((closed - opened).total_seconds())
+                )
+                history.append(
+                    {
+                        "source_id": source_id,
+                        "position_id": position_id,
+                        "order_id": exchange_order_id or client_order_id or None,
+                        "symbol": symbol,
+                        "side": (
+                            str(item.get("side")).casefold()
+                            if str(item.get("side") or "").casefold()
+                            in {"long", "short"}
+                            else None
+                        ),
+                        "status": str(item.get("status") or "closed"),
+                        "entry": _decimal_text(
+                            _optional_decimal(item.get("entry_fill_price"))
+                        ),
+                        "exit": _decimal_text(
+                            _optional_decimal(item.get("close_price"))
+                        ),
+                        "opened_at": opened_at,
+                        "entry_filled_at": entry_filled_at,
+                        "closed_at": closed_at,
+                        "exit_filled_at": exit_filled_at,
+                        "duration_seconds": duration_seconds,
+                        "pnl": _decimal_text(
+                            _optional_decimal(item.get("realized_pnl"))
+                        ),
+                        "pnl_basis": (
+                            "net_after_trading_fees"
+                            if execution_mode == TradingMode.PAPER.value
+                            else "gross_before_fees_and_funding"
+                        ),
+                        "closure_reason": item.get("closure_reason"),
+                        "execution_mode": execution_mode,
+                    }
+                )
+
+        positions.sort(
+            key=lambda row: (str(row.get("opened_at") or ""), row["source_id"]),
+            reverse=True,
+        )
+        orders.sort(
+            key=lambda row: (str(row.get("created_at") or ""), row["source_id"]),
+            reverse=True,
+        )
+        history.sort(
+            key=lambda row: (str(row.get("closed_at") or ""), row["source_id"]),
+            reverse=True,
+        )
+        return {
+            "positions": positions[:safe_limit],
+            "orders": orders[:safe_limit],
+            "history": history[:safe_limit],
+        }
+
     def copy_signal_cards(self, limit: int = 100) -> list[dict[str, Any]]:
         """Return signal cards joined only through durable exact identifiers."""
 
@@ -1275,7 +1770,7 @@ class TerminalService:
                     order = order_matches[-1]
                 if position_matches:
                     position = position_matches[-1]
-            else:
+            elif str(item.get("execution_mode") or "") == config.mode.value:
                 order_matches = [
                     candidate
                     for candidate in live_orders
@@ -1402,7 +1897,11 @@ class TerminalService:
                         "state": execution_state,
                         "pnl_basis": (
                             "net_after_trading_fees"
-                            if config.mode is TradingMode.PAPER
+                            if str(
+                                item.get("execution_mode")
+                                or config.mode.value
+                            )
+                            == TradingMode.PAPER.value
                             else "gross_before_fees_and_funding"
                         ),
                         "client_order_id": item.get("client_order_id"),
@@ -2578,6 +3077,11 @@ class TerminalService:
                 )
                 self.audit_store.update_signal_status(signal.source_id, "submitting")
 
+                execution_position_id: str | None = None
+                execution_quantity: str | None = None
+                execution_entry_price: str | None = None
+                execution_opened_at: str | None = None
+                execution_entry_filled_at: str | None = None
                 if config.mode is TradingMode.PAPER:
                     order = self.paper.submit_signal(
                         execution_signal,
@@ -2591,6 +3095,39 @@ class TerminalService:
                         "order_id": order.id,
                         "mode": "paper",
                     }
+                    snapshot = self.paper.snapshot()
+                    exact_orders = [
+                        candidate
+                        for candidate in snapshot.orders
+                        if candidate.id == order.id
+                        and candidate.signal_id == signal.source_id
+                    ]
+                    exact_positions = [
+                        candidate
+                        for candidate in snapshot.positions
+                        if candidate.source_id == signal.source_id
+                    ]
+                    if len(exact_orders) == 1:
+                        exact_order = exact_orders[0]
+                        execution_quantity = str(exact_order.quantity)
+                        execution_entry_price = (
+                            None
+                            if exact_order.filled_price is None
+                            else str(exact_order.filled_price)
+                        )
+                        execution_entry_filled_at = (
+                            None
+                            if exact_order.filled_at is None
+                            else exact_order.filled_at.isoformat()
+                        )
+                    if len(exact_positions) == 1:
+                        exact_position = exact_positions[0]
+                        execution_position_id = exact_position.id
+                        execution_quantity = str(exact_position.quantity)
+                        execution_entry_price = str(exact_position.entry_price)
+                        execution_opened_at = (
+                            exact_position.opened_at.isoformat()
+                        )
                 else:
                     assert client is not None
                     dual_mode = bool(client.query_position_mode())
@@ -2618,6 +3155,10 @@ class TerminalService:
                         stop_loss=str(signal.sl),
                         working_type="MARK_PRICE",
                     )
+                    (
+                        execution_opened_at,
+                        execution_entry_filled_at,
+                    ) = _live_entry_execution_times(result)
 
                 self.audit_store.update_signal_execution(
                     signal.source_id,
@@ -2625,13 +3166,20 @@ class TerminalService:
                     execution_mode=config.mode.value,
                     client_order_id=client_order_id,
                     exchange_order_id=_result_order_id(result),
-                    position_id=_result_position_id(result),
+                    position_id=(
+                        execution_position_id
+                        or _result_position_id(result)
+                    ),
                     leverage=leverage,
                     margin_mode=(
                         "isolated"
                         if config.mode is TradingMode.PAPER
                         else None
                     ),
+                    quantity=execution_quantity,
+                    entry_fill_price=execution_entry_price,
+                    opened_at=execution_opened_at,
+                    entry_filled_at=execution_entry_filled_at,
                 )
                 self.audit_store.update_signal_status(signal.source_id, "submitted")
             self.audit_store.add_event(
@@ -2800,6 +3348,7 @@ class TerminalService:
         problems: list[str] = []
         close_price: str | None = None
         realized_pnl: str | None = None
+        exit_filled_at: str | None = None
         with self._trade_lock:
             current = self.audit_store.get_signal(source_id)
             if current is None:
@@ -2844,6 +3393,11 @@ class TerminalService:
                                 else str(closed.close_price)
                             )
                             realized_pnl = str(closed.realized_pnl)
+                            exit_filled_at = (
+                                None
+                                if closed.closed_at is None
+                                else closed.closed_at.isoformat()
+                            )
                         except PaperBrokerError:
                             problems.append("paper position close")
                 exact_positions = [
@@ -2860,6 +3414,11 @@ class TerminalService:
                         else str(closed.close_price)
                     )
                     realized_pnl = str(closed.realized_pnl)
+                    exit_filled_at = (
+                        None
+                        if closed.closed_at is None
+                        else closed.closed_at.isoformat()
+                    )
             else:
                 try:
                     client = self._exchange_client()
@@ -2875,6 +3434,11 @@ class TerminalService:
                     f"{symbol}: сопровождение сигнальной сделки не завершено",
                 )
                 return False
+            if exit_filled_at is not None:
+                self.audit_store.update_signal_execution(
+                    source_id,
+                    exit_filled_at=exit_filled_at,
+                )
             transitioned = self.audit_store.transition_signal_terminal(
                 source_id,
                 status=terminal[0],
@@ -2942,6 +3506,7 @@ class TerminalService:
 
             order: dict[str, Any] | None = None
             order_status = ""
+            order_identity_exact = False
             filled_quantity: Decimal | None = None
             query_order = getattr(client, "query_futures_order", None)
             if not (client_order_id or exchange_order_id):
@@ -2961,6 +3526,23 @@ class TerminalService:
                 except (BingXError, ValueError, AttributeError):
                     problems.append("cannot verify exact entry order")
                 else:
+                    raw_order_id = _result_order_id(order)
+                    raw_client_order_id = _item_client_order_id(order)
+                    order_identity_exact = not (
+                        (
+                            exchange_order_id
+                            and raw_order_id
+                            and raw_order_id != exchange_order_id
+                        )
+                        or (
+                            client_order_id
+                            and raw_client_order_id
+                            and raw_client_order_id.casefold()
+                            != client_order_id.casefold()
+                        )
+                    )
+                    if not order_identity_exact:
+                        problems.append("exact entry order identity mismatch")
                     order_status = _normalized_order_status(
                         order.get("status")
                     )
@@ -2975,7 +3557,8 @@ class TerminalService:
                         exchange_order_id or _result_order_id(order) or ""
                     )
                     if (
-                        confirmed_order_id
+                        order_identity_exact
+                        and confirmed_order_id
                         and confirmed_order_id != exchange_order_id
                     ):
                         exchange_order_id = confirmed_order_id
@@ -2984,19 +3567,33 @@ class TerminalService:
                             exchange_order_id=confirmed_order_id,
                         )
                     exact_position_id = _result_position_id(order)
-                    if exact_position_id:
-                        stored_position_id = exact_position_id
-                        self.audit_store.update_signal_execution(
-                            source_id,
-                            position_id=exact_position_id,
-                        )
-                        if not position_was_stored:
-                            position_linked_at = utc_now()
+                    if order_identity_exact and exact_position_id:
+                        if (
+                            stored_position_id
+                            and exact_position_id != stored_position_id
+                        ):
+                            problems.append(
+                                "exact entry order position identity mismatch"
+                            )
+                            order_identity_exact = False
+                        else:
+                            stored_position_id = exact_position_id
+                            self.audit_store.update_signal_execution(
+                                source_id,
+                                position_id=exact_position_id,
+                            )
+                            if not position_was_stored:
+                                position_linked_at = utc_now()
 
             exact_fills: list[dict[str, Any]] | None = None
             if (
                 order is not None
-                and not stored_position_id
+                and order_identity_exact
+                and (
+                    not stored_position_id
+                    or not item.get("opened_at")
+                    or not item.get("entry_filled_at")
+                )
                 and exchange_order_id
             ):
                 list_fills = getattr(client, "list_futures_fills", None)
@@ -3020,19 +3617,16 @@ class TerminalService:
                             fill
                             for fill in fills
                             if isinstance(fill, dict)
+                            and _matches_exact_order_ids(
+                                fill,
+                                exchange_order_id=exchange_order_id,
+                                client_order_id=client_order_id,
+                            )
                             and (
-                                (
-                                    exchange_order_id
-                                    and _item_order_id(fill)
-                                    == exchange_order_id
-                                )
-                                or (
-                                    client_order_id
-                                    and str(
-                                        _item_client_order_id(fill) or ""
-                                    ).casefold()
-                                    == client_order_id.casefold()
-                                )
+                                not stored_position_id
+                                or not _item_position_id(fill)
+                                or _item_position_id(fill)
+                                == stored_position_id
                             )
                         ]
                         exact_fills = matched_fills if fills_complete else None
@@ -3053,6 +3647,24 @@ class TerminalService:
                             problems.append(
                                 "entry fills reference multiple positions"
                             )
+
+            if order is not None and order_identity_exact:
+                opened_at, entry_filled_at = _live_entry_execution_times(
+                    order, exact_fills or []
+                )
+                self.audit_store.update_signal_execution(
+                    source_id,
+                    quantity=_decimal_text(
+                        None
+                        if filled_quantity is None
+                        else abs(filled_quantity)
+                    ),
+                    entry_fill_price=_decimal_text(
+                        _first_decimal(order, "avgPrice", "fillPrice")
+                    ),
+                    opened_at=opened_at,
+                    entry_filled_at=entry_filled_at,
+                )
 
             if order is not None:
                 cancelled_unfilled = (
@@ -3538,8 +4150,14 @@ class TerminalService:
         if not callable(query_order):
             return
         for item in outstanding:
-            if item.get("position_id"):
+            stored_position_id = str(item.get("position_id") or "")
+            if (
+                stored_position_id
+                and item.get("opened_at")
+                and item.get("entry_filled_at")
+            ):
                 continue
+            source_id = str(item.get("source_id") or "")
             pair = _item_pair(item)
             client_order_id = str(item.get("client_order_id") or "")
             exchange_order_id = str(item.get("exchange_order_id") or "")
@@ -3557,50 +4175,100 @@ class TerminalService:
             status = _normalized_order_status(order.get("status"))
             if status not in {"FILLED", "PARTIALLYFILLED"}:
                 continue
-            confirmed_order_id = (
-                exchange_order_id or _result_order_id(order) or ""
-            )
-            if confirmed_order_id and confirmed_order_id != exchange_order_id:
-                self.audit_store.update_signal_execution(
-                    str(item.get("source_id", "")),
-                    exchange_order_id=confirmed_order_id,
-                )
+            raw_order_id = _result_order_id(order)
+            raw_client_order_id = _item_client_order_id(order)
+            if (
+                exchange_order_id
+                and raw_order_id
+                and raw_order_id != exchange_order_id
+            ):
+                continue
+            if (
+                client_order_id
+                and raw_client_order_id
+                and raw_client_order_id.casefold()
+                != client_order_id.casefold()
+            ):
+                continue
+            confirmed_order_id = exchange_order_id or raw_order_id or ""
             exact_position_id = _result_position_id(order)
-            if exact_position_id:
-                self.audit_store.update_signal_execution(
-                    str(item.get("source_id", "")),
-                    position_id=exact_position_id,
-                )
+            if (
+                stored_position_id
+                and exact_position_id
+                and exact_position_id != stored_position_id
+            ):
                 continue
-            if not confirmed_order_id:
-                continue
-            received = _aware_datetime(item.get("received_at")) or utc_now()
-            try:
-                fills, fills_complete = _futures_fills_window(
-                    client,
-                    pair,
-                    start_ts=int(
-                        (received - timedelta(minutes=5)).timestamp() * 1000
-                    ),
-                    end_ts=int(utc_now().timestamp() * 1000),
-                    order_id=confirmed_order_id,
-                )
-            except (BingXError, ValueError, AttributeError):
-                continue
-            if not fills_complete:
-                continue
+
+            exact_fills: list[dict[str, Any]] = []
+            if confirmed_order_id:
+                # received_at only bounds the exchange query.  It is never
+                # projected as an execution timestamp.
+                received = _aware_datetime(item.get("received_at")) or utc_now()
+                try:
+                    fills, fills_complete = _futures_fills_window(
+                        client,
+                        pair,
+                        start_ts=int(
+                            (received - timedelta(minutes=5)).timestamp()
+                            * 1000
+                        ),
+                        end_ts=int(utc_now().timestamp() * 1000),
+                        order_id=confirmed_order_id,
+                    )
+                except (BingXError, ValueError, AttributeError):
+                    fills_complete = False
+                    fills = []
+                if fills_complete:
+                    exact_fills = [
+                        fill
+                        for fill in fills
+                        if isinstance(fill, dict)
+                        and _item_order_id(fill) == confirmed_order_id
+                        and (
+                            not stored_position_id
+                            or not _item_position_id(fill)
+                            or _item_position_id(fill)
+                            == stored_position_id
+                        )
+                    ]
+
             fill_position_ids = {
                 str(_item_position_id(fill) or "")
-                for fill in fills
-                if isinstance(fill, dict)
-                and _item_order_id(fill) == confirmed_order_id
-                and _item_position_id(fill)
+                for fill in exact_fills
+                if _item_position_id(fill)
             }
-            if len(fill_position_ids) == 1:
-                self.audit_store.update_signal_execution(
-                    str(item.get("source_id", "")),
-                    position_id=fill_position_ids.pop(),
-                )
+            if exact_position_id:
+                fill_position_ids.add(exact_position_id)
+            if stored_position_id:
+                fill_position_ids.add(stored_position_id)
+            resolved_position_id = (
+                fill_position_ids.pop()
+                if len(fill_position_ids) == 1
+                else None
+            )
+            opened_at, entry_filled_at = _live_entry_execution_times(
+                order, exact_fills
+            )
+            quantity = _first_decimal(
+                order,
+                "executedQty",
+                "cumQty",
+                "filledQty",
+                "filled_quantity",
+            )
+            self.audit_store.update_signal_execution(
+                source_id,
+                exchange_order_id=confirmed_order_id or None,
+                position_id=resolved_position_id,
+                quantity=_decimal_text(
+                    None if quantity is None else abs(quantity)
+                ),
+                entry_fill_price=_decimal_text(
+                    _first_decimal(order, "avgPrice", "fillPrice")
+                ),
+                opened_at=opened_at,
+                entry_filled_at=entry_filled_at,
+            )
 
     def _reconcile_copied_signal_lifecycles(self, config: AppConfig) -> None:
         """Project exact broker outcomes into the durable signal lifecycle."""
@@ -3660,6 +4328,11 @@ class TerminalService:
                             if order.filled_price is None
                             else str(order.filled_price)
                         ),
+                        entry_filled_at=(
+                            None
+                            if order.filled_at is None
+                            else order.filled_at.isoformat()
+                        ),
                     )
                 if position is not None:
                     self.audit_store.update_signal_execution(
@@ -3669,6 +4342,12 @@ class TerminalService:
                         margin_mode=position.margin_mode.value,
                         quantity=str(position.quantity),
                         entry_fill_price=str(position.entry_price),
+                        opened_at=position.opened_at.isoformat(),
+                        exit_filled_at=(
+                            None
+                            if position.closed_at is None
+                            else position.closed_at.isoformat()
+                        ),
                     )
                     if position.status is PositionStatus.OPEN:
                         continue
@@ -3837,14 +4516,7 @@ class TerminalService:
             ] | None = None
             ordered_groups = sorted(
                 fills_by_order.items(),
-                key=lambda group: max(
-                    _event_time_iso(
-                        fill.get("time")
-                        or fill.get("filledTime")
-                        or fill.get("updateTime")
-                    )
-                    for fill in group[1]
-                ),
+                key=lambda group: max(_exact_fill_times(group[1]) or [""]),
                 reverse=True,
             )
             for close_order_id, close_fills in ordered_groups:
@@ -3911,7 +4583,6 @@ class TerminalService:
             weighted_price = Decimal("0")
             total_quantity = Decimal("0")
             fallback_prices: list[Decimal] = []
-            close_times: list[str] = []
             for fill in close_fills:
                 price = _first_decimal(fill, "price", "avgPrice")
                 quantity = _first_decimal(
@@ -3926,13 +4597,7 @@ class TerminalService:
                     if quantity is not None and quantity > 0:
                         weighted_price += price * quantity
                         total_quantity += quantity
-                close_times.append(
-                    _event_time_iso(
-                        fill.get("time")
-                        or fill.get("filledTime")
-                        or fill.get("updateTime")
-                    )
-                )
+            close_times = _exact_fill_times(close_fills)
             aggregate_price = (
                 weighted_price / total_quantity
                 if total_quantity > 0
@@ -3965,11 +4630,17 @@ class TerminalService:
                 if all_exit_realized
                 else None
             )
+            exit_filled_at = max(close_times) if close_times else None
+            if exit_filled_at is not None:
+                self.audit_store.update_signal_execution(
+                    source_id,
+                    exit_filled_at=exit_filled_at,
+                )
             transitioned = self.audit_store.transition_signal_terminal(
                 source_id,
                 status="closed",
                 closure_reason=closure_reason,
-                closed_at=max(close_times) if close_times else _now_iso(),
+                closed_at=_now_iso(),
                 close_price=_decimal_text(aggregate_price),
                 realized_pnl=_decimal_text(aggregate_pnl),
             )

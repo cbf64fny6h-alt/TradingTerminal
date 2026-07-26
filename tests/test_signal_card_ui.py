@@ -17,8 +17,8 @@ class SignalCardUITests(unittest.TestCase):
         cls.styles = (WEB / "styles.css").read_text(encoding="utf-8")
 
     def test_signal_card_module_loads_before_the_application(self) -> None:
-        module_marker = 'src="/signal_cards.js?v=0.9.0-build15"'
-        application_marker = 'src="/app.js?v=0.9.0-build15"'
+        module_marker = 'src="/signal_cards.js?v=0.9.0-build16"'
+        application_marker = 'src="/app.js?v=0.9.0-build16"'
 
         self.assertIn(module_marker, self.html)
         self.assertIn(application_marker, self.html)
@@ -71,7 +71,7 @@ class SignalCardUITests(unittest.TestCase):
             "openCopyForceClose(forceClose);",
             "source_id: pending.source_id",
             "api('/copy/signals/force-close', { method: 'POST', body })",
-            "loadCopySignalCards(), loadSignals(), loadPositions(), "
+            "loadCopySignalCards(), loadCopyActivity(), loadSignals(), loadPositions(), "
             "loadOrders(), loadBalances(), loadAccountSummary()",
             "Отключение монеты остановит только будущие входы",
         ):
@@ -79,7 +79,7 @@ class SignalCardUITests(unittest.TestCase):
 
     def test_card_selection_opens_market_data_while_copying_is_off(self) -> None:
         select_start = self.javascript.index(
-            "async function selectCopyTab(symbol)"
+            "async function selectCopyTab(symbol, sourceId = undefined)"
         )
         select_end = self.javascript.index(
             "\n  function renderCopyWorkspace()",
@@ -164,11 +164,160 @@ class SignalCardUITests(unittest.TestCase):
             "right: 13px;",
             ".copy-signal-force-close {",
             "margin-top: auto;",
+            "grid-template-columns: repeat(3, minmax(270px, 1fr));",
+            "grid-auto-rows: 344px;",
+            "height: 344px;",
+            ".copy-trading-layout {",
+            ".copy-activity-panel {",
             "@media (max-width: 1360px)",
-            ".copy-control-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }",
+            "@container copy-signal-screen (max-width: 1215px)",
             "@media (prefers-reduced-motion: reduce)",
         ):
             self.assertIn(fragment, self.styles)
+
+    def test_signal_cards_are_paged_in_nine_card_grids(self) -> None:
+        for fragment in (
+            'id="copySignalPager"',
+            'id="copySignalPagePrevious"',
+            'id="copySignalPageNext"',
+        ):
+            self.assertIn(fragment, self.html)
+        for fragment in (
+            "const COPY_SIGNAL_PAGE_SIZE = 9;",
+            "Math.ceil(allSymbols.length / COPY_SIGNAL_PAGE_SIZE)",
+            "allSymbols.slice(pageStart, pageStart + COPY_SIGNAL_PAGE_SIZE)",
+            "page: state.copySignalPage",
+        ):
+            self.assertIn(fragment, self.javascript)
+        self.assertIn("min-height: 1078px;", self.styles)
+        self.assertIn("align-content: start;", self.styles)
+
+    def test_copy_screen_has_one_overview_and_risk_controls_live_in_settings(
+        self,
+    ) -> None:
+        copy_screen = self.html[
+            self.html.index('id="copyScreen"'):
+            self.html.index('id="settingsScreen"')
+        ]
+        settings_screen = self.html[
+            self.html.index('id="settingsScreen"'):
+            self.html.index('id="journalScreen"')
+        ]
+        for fragment in (
+            'id="copyOverviewPanel"',
+            'id="globalLeverage"',
+            'id="globalOrderUsdt"',
+            'id="copyMasterButton"',
+            'id="copyStopButton"',
+            "Начать копирование",
+            "Закончить копирование",
+        ):
+            self.assertIn(fragment, copy_screen)
+        self.assertNotIn('id="riskMaxPosition"', copy_screen)
+        self.assertNotIn("Риск-менеджмент", copy_screen)
+        for fragment in (
+            'class="card settings-card risk-card settings-risk-card"',
+            'id="riskMaxPosition"',
+            'id="saveRiskButton"',
+        ):
+            self.assertIn(fragment, settings_screen)
+
+    def test_activity_panel_has_three_accessible_tabs_and_exact_history_details(
+        self,
+    ) -> None:
+        for fragment in (
+            'id="copyActivityTabs" role="tablist"',
+            'role="tab" aria-selected="true" '
+            'aria-controls="copyActivityPositionsPanel"',
+            'aria-controls="copyActivityOrdersPanel"',
+            'aria-controls="copyActivityHistoryPanel"',
+            'role="tabpanel" aria-labelledby="copyActivityPositionsTab"',
+            'role="tabpanel" aria-labelledby="copyActivityOrdersTab"',
+            'role="tabpanel" aria-labelledby="copyActivityHistoryTab"',
+            'id="copyActivityPositionsCount"',
+            'id="copyActivityOrdersCount"',
+            'id="copyActivityHistoryCount"',
+        ):
+            self.assertIn(fragment, self.html)
+        for fragment in (
+            "api('/copy/activity?limit=500'",
+            "activeCopySourceId: null",
+            "data-copy-activity-source-id",
+            "data-copy-history-toggle",
+            "copyActivityModeMarkup(item)",
+            "execution_mode",
+            "Точка входа",
+            "Точка выхода",
+            "Продолжительность",
+            "duration_seconds",
+            "expandedCopyHistorySignals",
+            "selectCopySignal(sourceId, symbol)",
+        ):
+            self.assertIn(fragment, self.javascript)
+
+    def test_activity_history_is_not_deduplicated_by_symbol_or_guessed_from_signal_time(
+        self,
+    ) -> None:
+        activity_start = self.javascript.index(
+            "function fallbackCopyActivityFromCards()"
+        )
+        activity_end = self.javascript.index(
+            "\n  function copyActivityForceButton",
+            activity_start,
+        )
+        activity_source = self.javascript[activity_start:activity_end]
+        self.assertIn("for (const record of state.copySignalCards)", activity_source)
+        self.assertIn("source_id: sourceId", activity_source)
+        self.assertIn("positionId && openedAt && closedAt", activity_source)
+        self.assertNotIn("received_at", activity_source)
+        self.assertNotIn("valid_from", activity_source)
+        self.assertNotIn("position_linked_at", activity_source)
+
+    def test_activity_duration_is_never_guessed_from_observation_timestamps(
+        self,
+    ) -> None:
+        duration_start = self.javascript.index(
+            "function formatCopyDuration(value)"
+        )
+        duration_end = self.javascript.index(
+            "\n  function copyClosureLabel",
+            duration_start,
+        )
+        duration_source = self.javascript[duration_start:duration_end]
+        self.assertIn("nullableNumber(value)", duration_source)
+        self.assertNotIn("parseDate", duration_source)
+        self.assertNotIn("openedAt", duration_source)
+        self.assertNotIn("closedAt", duration_source)
+        self.assertIn(
+            "Точное время входа или выхода не подтверждено биржей",
+            self.javascript,
+        )
+
+    def test_activity_disclosure_reuses_same_symbol_stream_and_restores_focus(
+        self,
+    ) -> None:
+        selector_start = self.javascript.index(
+            "async function selectCopySignal(sourceId, symbol)"
+        )
+        selector_end = self.javascript.index(
+            "\n  function copySignalCardMarkup",
+            selector_start,
+        )
+        selector_source = self.javascript[selector_start:selector_end]
+        self.assertIn(
+            "const sameSymbol = state.activeCopySymbol === normalized;",
+            selector_source,
+        )
+        self.assertIn("if (sameSymbol)", selector_source)
+        self.assertIn("redrawCopyChart();", selector_source)
+        self.assertIn(
+            'data-copy-activity-focus="force:${escapeHtml(sourceId)}"',
+            self.javascript,
+        )
+        self.assertIn(
+            "node.dataset.copyActivityFocus === focusedIdentity",
+            self.javascript,
+        )
 
     def test_pure_signal_card_regression_vectors(self) -> None:
         node = os.environ.get("NODE_BINARY") or shutil.which("node")

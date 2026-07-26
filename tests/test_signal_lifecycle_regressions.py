@@ -392,6 +392,13 @@ class SignalLifecycleRegressionTests(unittest.TestCase):
         self.assertEqual(stored["closure_reason"], expected_reason)
         self.assertEqual(stored["close_price"], "101.5")
         self.assertEqual(stored["realized_pnl"], "5.00")
+        self.assertEqual(
+            stored["exit_filled_at"],
+            datetime.fromtimestamp(
+                1_721_390_400_200 / 1000, tz=UTC
+            ).isoformat(),
+        )
+        self.assertNotEqual(stored["closed_at"], stored["exit_filled_at"])
         self.assertIn("close-900", client.queried_order_ids)
 
     def test_take_profit_type_is_queried_and_multifills_are_aggregated(

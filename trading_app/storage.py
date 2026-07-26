@@ -24,6 +24,11 @@ TERMINAL_SIGNAL_STATUSES = frozenset(
         "provider_cancelled",
     }
 )
+ACTIVE_EXECUTION_STATUSES = (
+    "submitted",
+    "submitting",
+    "uncertain",
+)
 
 
 def utc_now_iso() -> str:
@@ -145,6 +150,11 @@ class AuditStore:
         safe_payload["terminal_expires_at"] = (
             received + SIGNAL_LIFETIME
         ).isoformat()
+        # Execution times are trusted only when the broker/exchange later
+        # supplies exact evidence through update_signal_execution.
+        safe_payload["opened_at"] = None
+        safe_payload["entry_filled_at"] = None
+        safe_payload["exit_filled_at"] = None
         with self._lock, self._connection:
             cursor = self._connection.execute(
                 """
@@ -203,6 +213,9 @@ class AuditStore:
         margin_mode: str | None = None,
         quantity: str | None = None,
         entry_fill_price: str | None = None,
+        opened_at: str | None = None,
+        entry_filled_at: str | None = None,
+        exit_filled_at: str | None = None,
     ) -> None:
         """Persist credential-free identifiers needed for safe reconciliation."""
 
@@ -218,6 +231,9 @@ class AuditStore:
                 "margin_mode": margin_mode,
                 "quantity": quantity,
                 "entry_fill_price": entry_fill_price,
+                "opened_at": opened_at,
+                "entry_filled_at": entry_filled_at,
+                "exit_filled_at": exit_filled_at,
             }.items()
             if value is not None
         }
@@ -235,6 +251,30 @@ class AuditStore:
                 # Remember when this immutable link was first discovered so a
                 # transiently invisible position is never treated as closed.
                 changes["position_linked_at"] = utc_now_iso()
+            # These are execution timestamps, not observation timestamps.
+            # Keep the earliest exact opening fill and the first confirmed
+            # completion timestamps. Later polling must never replace them
+            # with received_at or a local reconciliation time.
+            if payload.get("opened_at") and changes.get("opened_at"):
+                try:
+                    existing_open = datetime.fromisoformat(
+                        str(payload["opened_at"])
+                    )
+                    candidate_open = datetime.fromisoformat(
+                        str(changes["opened_at"])
+                    )
+                except (TypeError, ValueError):
+                    changes.pop("opened_at", None)
+                else:
+                    if existing_open.tzinfo is None:
+                        existing_open = existing_open.replace(tzinfo=UTC)
+                    if candidate_open.tzinfo is None:
+                        candidate_open = candidate_open.replace(tzinfo=UTC)
+                    if candidate_open >= existing_open:
+                        changes.pop("opened_at", None)
+            for timestamp_key in ("entry_filled_at", "exit_filled_at"):
+                if payload.get(timestamp_key):
+                    changes.pop(timestamp_key, None)
             payload.update(changes)
             self._connection.execute(
                 "UPDATE signals SET payload_json = ? WHERE source_id = ?",
@@ -403,6 +443,67 @@ class AuditStore:
                 FROM signals WHERE status = ? ORDER BY received_at ASC
                 """,
                 (clean_status,),
+            ).fetchall()
+        return [self._signal_row(row) for row in rows]
+
+    def list_active_execution_signals(
+        self, execution_mode: str, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """Return bounded active executions for one exact terminal mode."""
+
+        mode = str(execution_mode).strip().casefold()
+        if mode not in {"paper", "testnet", "live"}:
+            raise ValueError("invalid execution mode")
+        safe_limit = min(max(int(limit), 1), 500)
+        status_placeholders = ",".join("?" for _ in ACTIVE_EXECUTION_STATUSES)
+        with self._lock:
+            rows = self._connection.execute(
+                f"""
+                SELECT source_id, pair, received_at, status, payload_json, error
+                FROM signals
+                WHERE status IN ({status_placeholders})
+                  AND json_extract(payload_json, '$.execution_mode') = ?
+                  AND (
+                    NULLIF(json_extract(payload_json, '$.position_id'), '') IS NOT NULL
+                    OR NULLIF(json_extract(payload_json, '$.exchange_order_id'), '') IS NOT NULL
+                    OR NULLIF(json_extract(payload_json, '$.client_order_id'), '') IS NOT NULL
+                  )
+                ORDER BY received_at DESC
+                LIMIT ?
+                """,
+                (*ACTIVE_EXECUTION_STATUSES, mode, safe_limit),
+            ).fetchall()
+        return [self._signal_row(row) for row in rows]
+
+    def list_closed_position_signals(
+        self, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """Return bounded terminal signals with an exact position identity."""
+
+        safe_limit = min(max(int(limit), 1), 500)
+        statuses = tuple(sorted(TERMINAL_SIGNAL_STATUSES))
+        placeholders = ",".join("?" for _ in statuses)
+        with self._lock:
+            rows = self._connection.execute(
+                f"""
+                SELECT source_id, pair, received_at, status, payload_json, error
+                FROM signals
+                WHERE status IN ({placeholders})
+                  AND NULLIF(json_extract(payload_json, '$.execution_mode'), '') IS NOT NULL
+                  AND NULLIF(json_extract(payload_json, '$.position_id'), '') IS NOT NULL
+                  AND (
+                    NULLIF(json_extract(payload_json, '$.opened_at'), '') IS NOT NULL
+                    OR NULLIF(json_extract(payload_json, '$.entry_filled_at'), '') IS NOT NULL
+                  )
+                  AND NULLIF(json_extract(payload_json, '$.closed_at'), '') IS NOT NULL
+                  AND NULLIF(json_extract(payload_json, '$.closure_reason'), '') IS NOT NULL
+                ORDER BY COALESCE(
+                    json_extract(payload_json, '$.closed_at'),
+                    received_at
+                ) DESC
+                LIMIT ?
+                """,
+                (*statuses, safe_limit),
             ).fetchall()
         return [self._signal_row(row) for row in rows]
 
@@ -647,6 +748,9 @@ class AuditStore:
     @staticmethod
     def _signal_row(row: sqlite3.Row) -> dict[str, Any]:
         payload = json.loads(row["payload_json"])
+        payload.setdefault("opened_at", None)
+        payload.setdefault("entry_filled_at", None)
+        payload.setdefault("exit_filled_at", None)
         if not payload.get("terminal_expires_at"):
             # Backward-compatible migration for existing installations.  The
             # persisted received_at column makes this derivation stable across
